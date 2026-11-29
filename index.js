@@ -95,21 +95,6 @@ bot.use((ctx,next)=>{
   for(const method of ['sendMessage','sendDocument','sendPhoto','sendVideo']) ctx.telegram[method]=(chatId,content,extra)=>tgQueue[method](chatId,content,extra,{priority:PRIORITY.high});
   return next();
 });
-// ذكاء الإشعارات: محادثة حظرت البوت يتوقف الإرسال إليها، ويُستأنف فور رجوعها (رسالة/ضغطة زر/إلغاء الحظر).
-bot.use((ctx, next) => {
-  try {
-    const mcm = ctx.update.my_chat_member;
-    if (mcm) {
-      const status = mcm.new_chat_member?.status;
-      if (['kicked', 'left'].includes(status)) outboxWorker.block(mcm.chat.id, 'my_chat_member');
-      else if (['member', 'administrator'].includes(status)) outboxWorker.unblock(mcm.chat.id);
-    } else {
-      if (ctx.chat?.id) outboxWorker.unblock(ctx.chat.id);
-      if (ctx.from?.id) outboxWorker.unblock(ctx.from.id);
-    }
-  } catch (err) { console.warn('Blocked-chat tracking failed:', err.message); }
-  return next();
-});
 // أفضل جهد: يُحدَّث يوزر تيليجرام المخزَّن للطالب كلما تفاعل، بلا انتظار ودون كسر الرد لو فشل.
 bot.use((ctx,next)=>{
   if(ctx.from?.id)db.syncStudentUsername(ctx.from.id,ctx.from.username||null);
@@ -7217,10 +7202,8 @@ async function main() {
   timers.push(setInterval(checkConsecutiveAbsence, 10 * 60 * 1000));
   timers.push(setInterval(()=>runScheduleTick().catch(err=>console.error('Schedule failed:',err.message)), 30 * 1000));
   // إعادة فحص الملفات التي وصلت قبل إدخال جدول اليوم.
-  // كل دقيقة بدل 15 ثانية لتقليل استهلاك المعالج وقاعدة البيانات (التكلفة)؛ هذا مسار استرداد استثنائي،
-  // أما نشر الدرس العادي فيُعالَج لحظة وصوله ولا يمر بهذا المؤقت.
-  timers.push(setInterval(()=>recoverPendingChannelLessonsToday(), 60 * 1000));
-  timers.push(setInterval(()=>scheduledPublication.recoverAudioDaysToday().catch(err=>console.error('Audio day recovery failed:',err.message)), 60 * 1000));
+  timers.push(setInterval(()=>recoverPendingChannelLessonsToday(), 15 * 1000));
+  timers.push(setInterval(()=>scheduledPublication.recoverAudioDaysToday().catch(err=>console.error('Audio day recovery failed:',err.message)), 15 * 1000));
   // مواد اليوم المجدولة التي لم يُعرف منشورها تُفتح تلقائيًا بعد مهلة قصيرة من أول درس معروف.
   const scheduledFallback = require('./scheduledFallback').createScheduledFallback(db);
   if (scheduledFallback.graceMinutes !== null) {
