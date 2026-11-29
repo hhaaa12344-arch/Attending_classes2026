@@ -76,6 +76,7 @@ function createOutboxWorker(pool, queue, deleteMessage = null, { prepareNotifica
             if(mark?.kind==='student_absence')await c.query('UPDATE student_attendance_days SET student_alert_sent_at=COALESCE(student_alert_sent_at,now()) WHERE id=$1',[mark.id]);
             if(mark?.kind==='admin_absence')await c.query('UPDATE student_attendance_days SET admin_alert_sent_at=COALESCE(admin_alert_sent_at,now()) WHERE id=ANY($1::bigint[])',[mark.ids]);
             await c.query('COMMIT');
+            if(mark?.kind==='discussion_outage')console.log('DISCUSSION_OUTAGE_SENT '+JSON.stringify({caseId:mark.caseId,role:mark.role}));
           }catch(e){await c.query('ROLLBACK');throw e;}finally{c.release();}
         } catch (err) {
           const code = err.response?.error_code;
@@ -84,6 +85,7 @@ function createOutboxWorker(pool, queue, deleteMessage = null, { prepareNotifica
           await pool.query(`UPDATE notification_outbox SET status=$2,lease_until=NULL,
             available_at=now()+make_interval(secs=>$3),last_error=$4 WHERE id=$1`,
           [job.id, permanent ? 'failed' : 'pending', delay, String(code || err.code || 'DELIVERY_ERROR').slice(0, 100)]);
+          if(job.delivery_mark?.kind==='discussion_outage')console.warn('DISCUSSION_OUTAGE_DELIVERY '+JSON.stringify({caseId:job.delivery_mark.caseId,role:job.delivery_mark.role,status:permanent?'failed':'pending',code:code||err.code||'DELIVERY_ERROR'}));
         }
       }
     } finally { running = false; }

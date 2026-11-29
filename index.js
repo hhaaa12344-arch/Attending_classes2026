@@ -11,6 +11,7 @@ const scheduledPublication = require('./scheduledPublication').createScheduledPu
 const stageCorrections = require('./stageCorrections').createStageCorrections(db);
 const adminData = require('./adminData').createAdminData(db, studies);
 const scheduler = require('./scheduler').createScheduler({pool:db.pool,studies});
+const discussionOutageRepair = require('./discussionOutageRepair').createDiscussionOutageRepair(db.pool);
 const duplicateStudents = require('./duplicateStudents').createDuplicateStudents(db.pool);
 const {editDiscussionMessage,answerDiscussionCallback,endAttendanceMessage}=require('./discussionFlow');
 const studentReminders = require('./studentReminders');
@@ -4032,6 +4033,32 @@ bot.action(/admin_tunassign_do:(\d+)/, async (ctx) => {
 // ---------------------------------------------------------------------------
 const SLOT_PROMPT_LEAD_MINUTES = Number(process.env.SLOT_PROMPT_LEAD_MINUTES || 5);
 
+// Incident-specific callbacks deliberately have no attendance/decision deadline.
+// Authenticate against the stored original teacher/student, never callback data supplied by a client.
+bot.action(/^outage_(yes|no):(\d+)$/, async ctx=>{
+  await answerDiscussionCallback(ctx);
+  try{
+    const r=await discussionOutageRepair.decide(Number(ctx.match[2]),ctx.from.id,ctx.match[1]==='yes');
+    const text=r.status==='confirmed'
+      ?(r.repeated?'✅ سبق تأكيد هذه المباحثة؛ إشعارات الطلبة محفوظة، ولن تتكرر.':`✅ حُفظ تأكيد إقامة المباحثة. حُفظت إشعارات ${r.queued} طالبًا للإرسال، وزر حضورهم بلا مهلة انتهاء.`)
+      :r.status==='declined'?'حُفظ أن المباحثة لم تُقم. لن يُرسل طلب تسجيل حضور للطلبة.':'للموعد تسجيل سابق؛ استُبعد من المعالجة وبقي سجله محفوظًا.';
+    await editDiscussionMessage(ctx,text);
+  }catch(e){if(e.status&&e.status<500)return ctx.reply(e.message);throw e;}
+});
+bot.action(/^outage_attend:(\d+)$/, async ctx=>{
+  await answerDiscussionCallback(ctx);
+  try{
+    const r=await discussionOutageRepair.attend(Number(ctx.match[1]),ctx.from.id);
+    await editDiscussionMessage(ctx,r.repeated?'✅ حضورك محفوظ سابقًا، ولم يُكرر.':'✅ سُجّل حضورك كاملًا في المباحثة الأصلية ضمن معالجة العطل، بارك الله فيك.');
+  }catch(e){if(e.status&&e.status<500)return ctx.reply(e.message);throw e;}
+});
+bot.command('repair_status',async ctx=>{
+  if(!isAdmin(ctx))return;
+  const r=await discussionOutageRepair.status();
+  const counts=Object.fromEntries(['pending','confirmed','declined','skipped'].map(k=>[k,r.cases.filter(x=>x.status===k).length]));
+  return ctx.reply(`معالجة مباحثات 28 و29 نوفمبر 2026\nأسئلة الأساتذة: ${r.cases.length}\nبانتظار الرد: ${counts.pending}\nأكد الانعقاد: ${counts.confirmed}\nلم تُقم: ${counts.declined}\nاستُبعدت لاحقًا: ${counts.skipped}\nالطلبة الذين سجلوا بأنفسهم: ${r.cases.reduce((n,x)=>n+x.attended,0)}\nحالة الإرسال: ${r.deliveries.map(x=>`${x.status}: ${x.count}`).join('، ')||'لا يوجد'}`);
+});
+
 async function runScheduleTick() {
   // قفل بسيط يمنع تداخل جولتين (لو تأخرت جولة تجاوزت الدقيقة) فلا تُفتح جلسة مرتين.
   if (scheduleTickRunning) return;
@@ -7174,6 +7201,7 @@ async function main() {
   await studies.initStudiesSchema();
   await require('./examScoreRounding').roundExistingExamScores(db.pool);
   await initIntegritySchema(db.pool);
+  await require('./discussionOutageRepair').initSchema(db.pool);
   await stageCorrections.initSchema();
   await instituteLinks.initSchema();
   await initBackupSchema(db.pool);
@@ -7184,6 +7212,17 @@ async function main() {
   if (attendanceRepair.repaired) console.log(`صُحّح ${attendanceRepair.repaired} سجل حضور إداري كان لا يظهر في تقرير الطالب ✅`);
   backups.start();
   console.log('تم تجهيز قاعدة البيانات ✅');
+  // Exactly the authorized dates, once per database. Existing starts/decisions are excluded.
+  // Notifications persist without expires_at; only each recipient's decision completes a case.
+  try {
+    const repair=await discussionOutageRepair.queue();
+    const {cases,excludedCases,...counts}=repair;
+    console.log('DISCUSSION_OUTAGE_REPAIR '+JSON.stringify(counts));
+    if(!repair.repeated){
+      for(const item of cases)console.log('DISCUSSION_OUTAGE_CASE '+JSON.stringify(item));
+      for(const item of excludedCases)console.log('DISCUSSION_OUTAGE_EXCLUDED '+JSON.stringify(item));
+    }
+  } catch(err) { console.error('Discussion outage repair failed:',err.message); }
   try {
     await bot.telegram.setMyCommands([
       {command:'start',description:'إظهار القائمة الرئيسية واستعادة الأزرار'},

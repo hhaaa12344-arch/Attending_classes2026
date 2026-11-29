@@ -20,6 +20,7 @@ function createAdminServer({db,studies,adminData,scheduler,botToken,adminIds,ori
   const extraLessons=require('./extraLessons').createExtraLessons(db,{tz:studies.SCHEDULE_TZ});
   const reportGrants=require('./reportGrants').createReportGrants(db.pool,{tz:studies.SCHEDULE_TZ,acceptDays:[...new Set([...studies.REPORT_SEND_DAYS,...studies.REPORT_LATE_DAYS])]});
   const discussionAttendance=require('./discussionAttendance').createDiscussionAttendance(db.pool);
+  const discussionOutageRepair=require('./discussionOutageRepair').createDiscussionOutageRepair(db.pool);
   const lessonRecovery=require('./lessonRecovery').createLessonRecovery(db);
   const scheduledFallback=require('./scheduledFallback').createScheduledFallback(db);
   const historicalRepair=require('./historicalLessonRepair').createHistoricalLessonRepair(db);
@@ -71,6 +72,7 @@ function createAdminServer({db,studies,adminData,scheduler,botToken,adminIds,ori
       if(req.method==='POST'&&route==='/logout'){sessions.revoke(token);return json(res,200,{ok:true});}
       if(req.method==='GET'){
         if(route==='/stages')result=await adminData.stages(q.seasonId?positiveInt(q.seasonId):null);
+        else if(route==='/discussion-outage-repair')result=await discussionOutageRepair.status();
         else if(/^\/stages\/\d+$/.test(route))result=await adminData.stage(positiveInt(route.split('/')[2]),q.seasonId?positiveInt(q.seasonId):null);
         else if(route==='/lesson-attendance.md'){
           const content=await adminData.lessonAttendanceMarkdown(q);
