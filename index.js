@@ -5196,103 +5196,103 @@ bot.action(/^stex_review:(\d+)$/,async ctx=>{
   return ctx.reply(buffer);
 });
 
-// يعرض السؤال التالي، أو ينهي الامتحان ويُظهر الدرجة فور انتهائه.
-async function sendNextExamQuestion(ctx, attemptId, examId) {
-  const q = await studies.getNextUnansweredQuestion(attemptId);
-  if (!q) {
-    const result = await studies.finalizeAttempt(attemptId);
-    const exam = await studies.getExamById(examId);
-    return ctx.reply(
-      `✅ انتهى الامتحان وسُلّم.\n\n` +
-        `📊 درجتك: ${Number(result.score)} من ${Number(exam.max_score)}\n` +
-        `الإجابات الصحيحة: ${Number(result.correct_count)} من ${Number(result.total_questions)}\n\n` +
-        'وفقك الله.',
-      studentMainMenu(await effectiveStudent(ctx))
-    );
-  }
-  const options =
-    q.question_type === 'tf'
-      ? ['صح', 'خطأ']
-      : Array.isArray(q.options)
-      ? q.options
-      : JSON.parse(q.options || '[]');
-  const view = require('./examQuestionView').buildExamQuestionView({
-    header: `السؤال ${q.display_no} من ${Number(q.total)}:`,
-    prompt: q.prompt,
-    options,
-    callbackFor: (i) => `stex_ans:${attemptId}:${q.id}:${i}`,
-    limitText: limitButtonText,
-  });
-  return ctx.reply(view.text, { reply_markup: { inline_keyboard: view.rows } });
+// Exam answers stay editable drafts until an explicit, confirmed final submission.
+const studentExamDraft=require('./studentExamDraft').createStudentExamDraft(db.pool);
+async function showExamResult(ctx,result,examId,expired=false){
+  const exam=await studies.getExamById(examId);
+  return editDiscussionMessage(ctx,
+    `${expired?'⏰ انتهت مهلة الامتحان وسُلّم بما أجبت عنه.':'✅ انتهى الامتحان وسُلّم.'}\n\n`+
+    `📊 درجتك: ${Number(result.score)} من ${Number(exam?.max_score||5)}\n`+
+    `الإجابات الصحيحة: ${Number(result.correct_count)} من ${Number(result.total_questions)}\n\n`+
+    'لا يمكن تعديل الإجابات بعد التسليم.');
 }
-
-bot.action(/stex_start:(\d+)/, async (ctx) => {
-  const student = await effectiveStudent(ctx);
-  if (!student) return ctx.answerCbQuery('الرجاء التسجيل أولًا.');
-  const examId = Number(ctx.match[1]);
-  try {
-    const attempt = await studies.startOrResumeAttempt(examId, student.id);
-    await ctx.answerCbQuery();
-    const exam = await studies.getExamById(examId);
-    await ctx.editMessageText(
-      `📝 ${exam.subject_name} — الامتحان الشهري ${exam.exam_number}\n` +
-        `عدد الأسئلة: ${Number(exam.question_count)} | الدرجة: ${Number(exam.max_score)}\n\n` +
-        'إن انقطع الاتصال ستُكمل من حيث توقفت.'
-    );
-    return sendNextExamQuestion(ctx, attempt.id, examId);
-  } catch (err) {
-    return ctx.answerCbQuery(err.message, { show_alert: true });
+async function examDraftError(ctx,err,attemptId,student){
+  if(err.code==='EXAM_CLOSED'&&attemptId){
+    const attempt=await studies.getAttemptById(attemptId);
+    if(attempt?.student_id!==student.id)return ctx.reply('غير مصرح.');
+    const result=await studies.finalizeAttempt(attemptId,{onlyIfClosed:true,studentId:student.id});
+    if(result)return showExamResult(ctx,result,attempt.exam_id,true);
   }
+  if(err.status&&err.status<500||['EXAM_CLOSED','INCOMPLETE','ALREADY_SUBMITTED','NOT_ENROLLED','QUESTION_REMOVED'].includes(err.code))return ctx.reply(err.message);
+  throw err;
+}
+async function showExamDraft(ctx,student,attemptId,{questionId=null,review=false}={}){
+  const draft=await studentExamDraft.get(attemptId,student.id);
+  if(draft.attempt.submitted_at)return showExamResult(ctx,draft.attempt,draft.attempt.exam_id);
+  let view;
+  if(review||!draft.questions.length||draft.answered===draft.questions.length&&!questionId)view=require('./studentExamDraft').reviewView(draft);
+  else{
+    const chosen=questionId||draft.questions.find(q=>q.answer===null)?.id||draft.questions[0].id;
+    view=require('./studentExamDraft').questionView(draft,chosen,limitButtonText);
+  }
+  if(view.text.length>3900){
+    for(let start=0;start<view.text.length;start+=3500){
+      const extra=start+3500>=view.text.length?{reply_markup:{inline_keyboard:view.rows}}:{};
+      await ctx.reply(view.text.slice(start,start+3500),extra);
+    }
+    return;
+  }
+  return editDiscussionMessage(ctx,view.text,{reply_markup:{inline_keyboard:view.rows}});
+}
+bot.action(/^stex_start:(\d+)$/, async ctx=>{
+  await answerDiscussionCallback(ctx);
+  const student=await effectiveStudent(ctx);if(!student)return ctx.reply('الرجاء التسجيل أولًا.');
+  try{
+    const attempt=await studies.startOrResumeAttempt(Number(ctx.match[1]),student.id,{reviewMode:true});
+    return await showExamDraft(ctx,student,attempt.id);
+  }catch(err){return examDraftError(ctx,err,null,student);}
 });
-
-bot.action(/stex_ans:(\d+):(\d+):(\d+)/, async (ctx) => {
-  const student = await effectiveStudent(ctx);
-  if (!student) return ctx.answerCbQuery('الرجاء التسجيل أولًا.');
-  const attemptId = Number(ctx.match[1]);
-  const questionId = Number(ctx.match[2]);
-  const index = Number(ctx.match[3]);
-
-  const attempt = await studies.getAttemptById(attemptId);
-  if (!attempt || attempt.student_id !== student.id) return ctx.answerCbQuery('غير مصرح.');
-  if (attempt.submitted_at) return ctx.answerCbQuery('سبق أن سلّمت هذا الامتحان.');
-
-  // يُفحص وقت الإغلاق عند كل إجابة، فلا تُقبل إجابة بعد انتهاء مهلة الامتحان
-  const examNow = await studies.getExamById(attempt.exam_id);
-  if (!examNow || !await studies.isExamAvailable(attempt.exam_id,student.id)) {
-    const expiredResult=await studies.finalizeAttempt(attemptId,{onlyIfClosed:true});
-    if(!expiredResult)return ctx.answerCbQuery('الامتحان غير متاح الآن؛ راجع نافذة الفتح الخاصة بك ثم أعد المحاولة.',{show_alert:true});
-    await ctx.answerCbQuery('انتهت مهلة الامتحان.', { show_alert: true });
-    const done = await studies.getAttemptById(attemptId);
-    return ctx.reply(
-      `⏰ انتهت مهلة الامتحان وسُلّم بما أجبت عنه.\n` +
-        `درجتك: ${Number(done.score)} من ${Number(examNow ? examNow.max_score : 5)}`,
-      studentMainMenu(await effectiveStudent(ctx))
-    );
-  }
-
-  const question = await studies.getQuestionById(questionId);
-  if (!question) {
-    // سؤال استُبعد بعد أن أُرسل للطالب: نُبطل الرسالة القديمة وننقله للسؤال التالي.
-    await ctx.answerCbQuery('استُبعد هذا السؤال من الامتحان ولا يُحتسب.', { show_alert: true });
-    try { await ctx.editMessageText('🚫 استُبعد هذا السؤال من الامتحان ولا يُحتسب.'); } catch (_) {}
-    return sendNextExamQuestion(ctx, attemptId, attempt.exam_id);
-  }
-  if (question.exam_id !== attempt.exam_id) return ctx.answerCbQuery('سؤال غير صالح.');
-
-  const options =
-    question.question_type === 'tf'
-      ? ['صح', 'خطأ']
-      : Array.isArray(question.options)
-      ? question.options
-      : JSON.parse(question.options || '[]');
-  const answer = options[index];
-  if (answer === undefined) return ctx.answerCbQuery('خيار غير صالح.');
-
-  try {await studies.submitAnswer(attemptId, questionId, answer);}
-  catch(err){return ctx.answerCbQuery(err.message,{show_alert:true});}
-  await ctx.answerCbQuery('سُجّلت إجابتك');
-  await ctx.editMessageText(`السؤال ${question.display_no}: ${question.prompt}\n\nإجابتك: ${answer} (تم الحفظ)`);
-  return sendNextExamQuestion(ctx, attemptId, attempt.exam_id);
+bot.action(/^stex_go:(\d+):(\d+)$/,async ctx=>{
+  await answerDiscussionCallback(ctx);
+  const student=await effectiveStudent(ctx);if(!student)return ctx.reply('الرجاء التسجيل أولًا.');
+  const attemptId=Number(ctx.match[1]);
+  try{return await showExamDraft(ctx,student,attemptId,{questionId:Number(ctx.match[2])});}
+  catch(err){return examDraftError(ctx,err,attemptId,student);}
+});
+bot.action(/^stex_check:(\d+)$/,async ctx=>{
+  await answerDiscussionCallback(ctx);
+  const student=await effectiveStudent(ctx);if(!student)return ctx.reply('الرجاء التسجيل أولًا.');
+  const attemptId=Number(ctx.match[1]);
+  try{return await showExamDraft(ctx,student,attemptId,{review:true});}
+  catch(err){return examDraftError(ctx,err,attemptId,student);}
+});
+bot.action(/^stex_ans:(\d+):(\d+):(\d+)$/,async ctx=>{
+  await answerDiscussionCallback(ctx);
+  const student=await effectiveStudent(ctx);if(!student)return ctx.reply('الرجاء التسجيل أولًا.');
+  const attemptId=Number(ctx.match[1]),questionId=Number(ctx.match[2]),choice=Number(ctx.match[3]);
+  try{
+    const draft=await studentExamDraft.get(attemptId,student.id);
+    if(draft.attempt.submitted_at)return showExamResult(ctx,draft.attempt,draft.attempt.exam_id);
+    const index=draft.questions.findIndex(q=>q.id===questionId);
+    if(index<0)return showExamDraft(ctx,student,attemptId,{review:true});
+    const options=require('./studentExamDraft').optionsFor(draft.questions[index]);
+    if(options[choice]===undefined)return ctx.reply('خيار غير صالح.');
+    await studentExamDraft.save(attemptId,questionId,options[choice],student.id);
+    const next=draft.questions[index+1];
+    return await showExamDraft(ctx,student,attemptId,next?{questionId:next.id}:{review:true});
+  }catch(err){return examDraftError(ctx,err,attemptId,student);}
+});
+bot.action(/^stex_submit:(\d+)$/,async ctx=>{
+  await answerDiscussionCallback(ctx);
+  const student=await effectiveStudent(ctx);if(!student)return ctx.reply('الرجاء التسجيل أولًا.');
+  const attemptId=Number(ctx.match[1]);
+  try{
+    const draft=await studentExamDraft.get(attemptId,student.id);
+    if(draft.attempt.submitted_at)return showExamResult(ctx,draft.attempt,draft.attempt.exam_id);
+    if(!draft.questions.length||draft.answered!==draft.questions.length)return showExamDraft(ctx,student,attemptId,{review:true});
+    return editDiscussionMessage(ctx,'📤 هل تؤكد تسليم الامتحان نهائيًا؟\nبعد التأكيد تُحتسب الدرجة ولا يمكنك تعديل أي إجابة.',
+      {reply_markup:{inline_keyboard:[[{text:'✅ تأكيد التسليم النهائي',callback_data:`stex_confirm:${attemptId}`}],
+        [{text:'↩️ العودة للمراجعة',callback_data:`stex_check:${attemptId}`}]]}});
+  }catch(err){return examDraftError(ctx,err,attemptId,student);}
+});
+bot.action(/^stex_confirm:(\d+)$/,async ctx=>{
+  await answerDiscussionCallback(ctx);
+  const student=await effectiveStudent(ctx);if(!student)return ctx.reply('الرجاء التسجيل أولًا.');
+  const attemptId=Number(ctx.match[1]);
+  try{
+    const result=await studentExamDraft.submit(attemptId,student.id);
+    return await showExamResult(ctx,result,result.exam_id);
+  }catch(err){return examDraftError(ctx,err,attemptId,student);}
 });
 
 bot.action(/stu_xfer:(\d+)/, async (ctx) => {

@@ -4,6 +4,7 @@ const { enqueueNotification } = require('./outbox');
 function createScheduler({ pool, studies }) {
   let running = false;
   const examNotifications=require('./examNotifications').createExamNotifications(pool);
+  const examDrafts=require('./studentExamDraft').createStudentExamDraft(pool);
   const promptLeadMinutes = Number(process.env.SLOT_PROMPT_LEAD_MINUTES || 5);
   if (!Number.isInteger(promptLeadMinutes) || promptLeadMinutes < 1 || promptLeadMinutes > 30) {
     throw new Error('SLOT_PROMPT_LEAD_MINUTES must be an integer from 1 to 30');
@@ -173,6 +174,7 @@ function createScheduler({ pool, studies }) {
         }
       }
       await examNotifications.tick();
+      await examDrafts.finalizeExpired();
       const pending = await pool.query(`SELECT id FROM mubahatha_sessions
         WHERE attendance_reopened_at IS NULL AND ((start_notifications_queued=false AND closes_at > now()
                AND opened_at + make_interval(mins => $1::int) <= now())

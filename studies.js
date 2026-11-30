@@ -225,6 +225,9 @@ async function initStudiesSchema() {
       answered_at TIMESTAMP NOT NULL DEFAULT now(),
       UNIQUE(attempt_id, question_id)
     );
+    -- Only attempts using the editable review flow are swept at their deadline.
+    -- Historical attempts retain their previous state.
+    ALTER TABLE exam_attempts ADD COLUMN IF NOT EXISTS review_mode BOOLEAN NOT NULL DEFAULT false;
 
     -- ---------- التقارير ----------
     CREATE TABLE IF NOT EXISTS student_reports (
