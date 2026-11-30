@@ -78,7 +78,10 @@ bot.use(async(ctx,next)=>{
 
 // طابور إرسال عام ينظّم معدّل الرسائل ويعالج 429؛ يُستعمل للبث الجماعي.
 const { createTelegramQueue, PRIORITY } = require('./telegramQueue');
-const tgQueue = createTelegramQueue(bot.telegram);
+// A file upload must not hold every student's replies until Telegraf's 500s HTTP timeout.
+// Use a separate bounded client; polling and backup transfers retain their own timeouts.
+const sendTelegram = require('./backups').boundedTelegram(new (require('telegraf').Telegram)(BOT_TOKEN),15000);
+const tgQueue = createTelegramQueue(sendTelegram);
 const REPORT_REMINDERS_ENABLED = process.env.WEEKLY_REPORT_REMINDERS === 'on';
 const weeklyReportReminders = require('./weeklyReportReminders').createWeeklyReportReminders(db.pool, {
   sendDays: studies.REPORT_SEND_DAYS, lateDays: studies.REPORT_LATE_DAYS, tz: studies.SCHEDULE_TZ,
@@ -153,7 +156,7 @@ bot.use(async (ctx, next) => {
   // Unknown actions are read-only denied in preview, including forged callbacks
   // from a different role. New write handlers cannot accidentally bypass a denylist.
   const previewReads = new Set(['pv_exit','menu_today','menu_previous_lessons','menu_report','pm_subj','sr_subj','sr_group','sr_page','sr_stu',
-    'gr_subj','gr_page','gr_stu','teacher_att','teacher_att_group','tg_subj','tg_group','ts_subj','ts_group','ex_subj','ex_view',
+    'gr_subj','gr_page','gr_stu','teacher_att','teacher_att_group','tg_subj','tg_group','ts_subj','ts_group','ts_download','ex_subj','ex_view',
     'stex_list','rep_subj','noop','noop_activity','il_view','student_grades','student_report_marks']);
   if (ctx.callbackQuery?.data && !previewReads.has(ctx.callbackQuery.data.split(':')[0])) {
     return ctx.answerCbQuery('👁️ المعاينة للقراءة فقط؛ اخرج منها لإجراء تعديلات.',{show_alert:true});
@@ -4501,20 +4504,40 @@ bot.hears('🗓️ جدول المباحثات', async (ctx,next) => {
   if (!actor) return undefined;
   const admin=isAdmin(ctx)&&!isInPreview(ctx);
   const slots = admin ? await studies.listAllSlots() : await studies.listTeacherSlots(actor.id);
-  if(slots.length)await sendMarkdownDoc(ctx,'جدول_المباحثات',
+  if(slots.length&&admin)await sendMarkdownDoc(ctx,'جدول_المباحثات',
     buildRtlMarkdownDoc(admin?'جدول مباحثات المعهد':'جدول مباحثات الأستاذ',
       ['المرحلة','المادة','المجموعة','الأستاذ','اليوم','الساعة'],
       slots.map(s=>[s.stage_name,s.subject_name,s.group_title||s.group_number,s.teacher_name||actor.full_name,
         studies.DAY_NAMES[s.day_of_week],studies.formatHour(s.hour,s.minute)]),'جميع المواعيد بتوقيت بغداد.'));
+  if(!admin)for(const text of require('./discussionSchedule').scheduleMessages(slots,{dayNames:studies.DAY_NAMES,formatHour:studies.formatHour}))await ctx.reply(text);
   return ctx.reply(
-    slots.length ? `أُرفق جدول المباحثات: ${slots.length} موعدًا. اختر الإجراء المطلوب:` : 'لا توجد مواعيد مباحثات نشطة. يمكنك إضافة موعد:',
+    slots.length ? `${admin?'أُرفق جدول المباحثات':'عُرض جدول مباحثاتك أعلاه'}: ${slots.length} موعدًا. اختر الإجراء المطلوب:` : 'لا توجد مواعيد مباحثات نشطة. يمكنك إضافة موعد:',
     Markup.inlineKeyboard([
+      ...(slots.length&&!admin?[[Markup.button.callback('⬇ تنزيل الجدول MD','ts_download')]]:[]),
       [Markup.button.callback('➕ إضافة موعد', 'ts_add')],
       ...(slots.length
         ? [[Markup.button.callback('🗑️ حذف موعد', 'ts_del')]]
         : []),
     ])
   );
+});
+
+bot.action('ts_download',async ctx=>{
+  await answerDiscussionCallback(ctx);
+  if(!(isAdmin(ctx)&&!isInPreview(ctx))&&!await effectiveTeacher(ctx))return ctx.reply('هذه الشاشة متاحة للأساتذة والأدمن فقط.');
+  const actor=await requireTeacher(ctx);if(!actor)return;
+  const admin=isAdmin(ctx)&&!isInPreview(ctx);
+  const slots=admin?await studies.listAllSlots():await studies.listTeacherSlots(actor.id);
+  if(!slots.length)return ctx.reply('لا توجد مواعيد مباحثات نشطة.');
+  try{
+    await sendMarkdownDoc(ctx,'جدول_المباحثات',buildRtlMarkdownDoc(admin?'جدول مباحثات المعهد':'جدول مباحثات الأستاذ',
+      ['المرحلة','المادة','المجموعة','الأستاذ','اليوم','الساعة'],
+      slots.map(s=>[s.stage_name,s.subject_name,s.group_title||s.group_number,s.teacher_name||actor.full_name,
+        studies.DAY_NAMES[s.day_of_week],studies.formatHour(s.hour,s.minute)]),'جميع المواعيد بتوقيت بغداد.'));
+  }catch(err){
+    if(err.name==='AbortError'||err.code==='ETIMEDOUT'||err.response?.error_code===429)return ctx.reply('تعذر تنزيل ملف الجدول الآن. يمكنك قراءة مواعيدك مباشرة من «🗓️ جدول المباحثات»، وإعادة محاولة التنزيل لاحقًا.');
+    throw err;
+  }
 });
 
 bot.action('ts_add', async (ctx) => {

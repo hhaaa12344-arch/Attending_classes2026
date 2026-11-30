@@ -63,7 +63,7 @@ function createTelegramQueue(telegram, { rate = DEFAULT_RATE, maxPending = 2000,
           continue;
         }
         // 403 حظر البوت / 400 محادثة غير موجودة: خطأ دائم لا يُعاد
-        if (code === 403 || code === 400) {
+        if (code === 403 || code === 400 || err.name === 'AbortError') {
           job.reject(err);
         } else if (job.attempts < MAX_RETRIES) {
           // خطأ شبكة مؤقت: إعادة محاولة محدودة
@@ -93,6 +93,7 @@ function createTelegramQueue(telegram, { rate = DEFAULT_RATE, maxPending = 2000,
     pendingCount: () => queue.length,
     stop: () => {
       stopped = true;
+      telegram.abortPending?.();
       for (const job of queue.splice(0)) job.reject(Object.assign(new Error('Queue stopped'), { code:'QUEUE_STOPPED' }));
     },
   };
