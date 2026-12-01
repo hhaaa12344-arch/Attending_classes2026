@@ -5,7 +5,7 @@ const { boundedTelegram } = require('./backups');
 
 // Use a sized multipart body for the verified backup instead of the legacy
 // chunked multipart stream. Only the dedicated backup sender uses this path.
-function createBackupTelegram(token, { fetchImpl = globalThis.fetch, timeoutMs = 120000 } = {}) {
+function createBackupTelegram(token, { fetchImpl = globalThis.fetch, timeoutMs = 600000 } = {}) {
   const telegram = new Telegram(token);
   const original = telegram.callApi.bind(telegram);
   telegram.callApi = async (method, payload, options = {}) => {
@@ -32,7 +32,7 @@ function createBackupTelegram(token, { fetchImpl = globalThis.fetch, timeoutMs =
     } catch (cause) {
       // Never retain a URL containing the bot token in errors or logs.
       throw Object.assign(Error('Backup upload transport failed'), {
-        code: cause?.cause?.code || cause?.code || cause?.name || 'UPLOAD_NETWORK_ERROR'
+        code: cause?.cause?.code || (typeof cause?.code === 'string' ? cause.code : cause?.name) || 'UPLOAD_NETWORK_ERROR'
       });
     }
     if (!response.ok || !data.ok) {
