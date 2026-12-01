@@ -70,10 +70,11 @@ function createBackups({pool,telegram,adminIds,clock=()=>new Date(),exporter=exp
       if(!force&&state.last_daily_date===date)return {current:true};
       if(!force&&state.retry_at&&new Date(state.retry_at)>now)return {deferred:true};
       if(force&&state.last_success_at&&now-new Date(state.last_success_at)<60000)return {current:true};
-      let archive;
+      let archive,phase='prepare';
       try {
         await c.query('UPDATE backup_control SET last_attempt_at=$1 WHERE id=1',[now]);
-        archive=await exporter(c,{now});
+        phase='export';
+        archive=await exporter(c,{now,onProgress:step=>{phase='export:'+step;}});
         if(stopped)return {stopped:true};
         const total=Object.values(archive.summary.counts).reduce((a,b)=>a+b,0);
         const caption='💾 آخر نسخة احتياطية لبيانات المعهد\n'+
@@ -84,6 +85,7 @@ function createBackups({pool,telegram,adminIds,clock=()=>new Date(),exporter=exp
         const doc={source:archive.file,filename:archive.filename};
         let messageId=Number(state.message_id)||null;
         async function createAnchor(){
+          phase='anchor';
           // Persist the message ID BEFORE attaching any database file. If a
           // network reply is lost, at worst a harmless text placeholder remains.
           const anchor=await telegram.sendMessage(Number(state.chat_id),
@@ -95,20 +97,24 @@ function createBackups({pool,telegram,adminIds,clock=()=>new Date(),exporter=exp
         if(!messageId)await createAnchor();
         let sent;
         try {
+          phase='upload';
           sent=await telegram.editMessageMedia(Number(state.chat_id),messageId,undefined,
             {type:'document',media:doc,caption});
         }catch(e){
           // Retry ambiguous network errors against the SAME persisted message.
           if(e.response?.error_code!==400||!/message to edit not found/i.test(e.response?.description||''))throw e;
           await createAnchor();
+          phase='upload';
           sent=await telegram.editMessageMedia(Number(state.chat_id),messageId,undefined,
             {type:'document',media:doc,caption});
         }
         if(!sent?.message_id||!sent?.document?.file_id)throw Error('Telegram did not confirm document upload');
+        phase='persist';
         // Persist Telegram identity before reporting success; it survives app restarts.
         await c.query(`UPDATE backup_control SET message_id=$1,file_id=$2,last_success_at=$3,last_daily_date=$4,
           filename=$5,file_size=$6,checksum=$7,row_count=$8,retry_at=NULL,last_error=NULL,failures=0,alert_date=NULL WHERE id=1`,
           [sent.message_id,sent.document.file_id,now,date,archive.filename,archive.size,archive.summary.sha256,total]);
+        logger.info?.('BACKUP_SUCCESS '+JSON.stringify({tables:archive.metadata.tables.length,rows:total,bytes:archive.size}));
         if(Number(state.message_id)!==Number(sent.message_id)){
           try{await telegram.pinChatMessage(Number(state.chat_id),sent.message_id,{disable_notification:true});}catch(_){/* Pinning is optional. */}
         }
@@ -119,6 +125,10 @@ function createBackups({pool,telegram,adminIds,clock=()=>new Date(),exporter=exp
         await c.query(`UPDATE backup_control SET last_error=$1,failures=$2,retry_at=$3 WHERE id=1`,[reason,failures,new Date(now.getTime()+retrySeconds*1000)]).catch(()=>{});
         // Error logs never include DB connection strings, tokens or record values.
         logger.error('Backup failed:',reason);
+        const known=/^(?:Backup checksum\/count mismatch|Incomplete backup|Missing metadata|Missing rows|Missing summary|Invalid backup header|Unsupported backup format\/schema|Invalid table metadata|Invalid backup row|Missing row separator|Unexpected backup content|Telegram did not confirm backup anchor|Telegram did not confirm document upload)$/.test(e.message||'')?e.message:undefined;
+        const telegramCause=/message to edit not found/i.test(e.response?.description||'')?'MESSAGE_NOT_FOUND':
+          /no media|can't be edited/i.test(e.response?.description||'')?'MESSAGE_NOT_EDITABLE':undefined;
+        logger.error('BACKUP_FAILED '+JSON.stringify({phase,code:String(e.response?.error_code||e.code||e.name||'UNKNOWN').slice(0,40),detail:known||telegramCause}));
         if(state.alert_date!==date){
           try{
             await telegram.sendMessage(Number(state.chat_id),'⚠️ النسخ الاحتياطي: '+reason);
@@ -139,7 +149,10 @@ function createBackups({pool,telegram,adminIds,clock=()=>new Date(),exporter=exp
     if(timer)return;
     stopped=false;
     // Immediate catch-up after restart; one lightweight check per minute.
-    void run(); timer=setInterval(()=>void run(),60000); timer.unref?.();
+    // A restart may have restored connectivity. Retry a failed backup immediately;
+    // a healthy daily backup keeps its ordinary schedule.
+    void status().then(s=>run(Boolean(s?.last_error))).catch(()=>logger.error('Backup service unavailable'));
+    timer=setInterval(()=>void run(),60000); timer.unref?.();
   }
   async function stop(){stopped=true;telegram.abortPending?.();if(timer)clearInterval(timer);timer=null;if(active)await active;}
 

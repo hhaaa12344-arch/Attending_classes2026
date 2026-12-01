@@ -34,7 +34,7 @@ async function schemaInfo(c) {
   return { schema, tables, schemaHash:hash(tables) };
 }
 
-async function exportArchive(c, { now = new Date(), maxUpload = MAX_UPLOAD } = {}) {
+async function exportArchive(c, { now = new Date(), maxUpload = MAX_UPLOAD, onProgress = () => {} } = {}) {
   const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'institute-backup-'));
   const filename = 'institute-backup-' + now.toISOString().replace(/[:.]/g,'-') + '.json.gz';
   const file = path.join(dir, filename);
@@ -45,12 +45,14 @@ async function exportArchive(c, { now = new Date(), maxUpload = MAX_UPLOAD } = {
     await c.query("SET LOCAL DateStyle='ISO, YMD'");
     await c.query("SET LOCAL IntervalStyle='postgres'");
     await c.query("SET LOCAL bytea_output='hex'");
+    onProgress('schema');
     const info = await schemaInfo(c);
     if (!info.tables.length) fail('لا توجد جداول لنسخها.');
     // Keep schema stable throughout the consistent snapshot; normal writes remain allowed.
     await c.query('LOCK TABLE ' + info.tables.map(t=>quote(info.schema)+'.'+quote(t.name)).join(',') + ' IN ACCESS SHARE MODE');
     const sequences = [];
     for (const t of info.tables) for (const col of t.columns) {
+      onProgress('sequence:'+t.name);
       const seq = (await c.query('SELECT pg_get_serial_sequence($1,$2) AS name', [quote(info.schema)+'.'+quote(t.name),col.name])).rows[0].name;
       if (!seq) continue;
       // The relation name comes from PostgreSQL, not the archive or a Telegram message.
@@ -65,6 +67,7 @@ async function exportArchive(c, { now = new Date(), maxUpload = MAX_UPLOAD } = {
       yield '{\n"metadata":'+JSON.stringify(metadata)+',\n"rows":[\n';
       let first = true;
       for (const t of info.tables) {
+        onProgress('rows:'+t.name);
         // Text casts preserve bigint, decimal, timestamp microseconds, JSON, bytea and arrays.
         const values = t.columns.map(col=>'r.'+quote(col.name)+'::text').join(',');
         await c.query(`DECLARE backup_rows NO SCROLL CURSOR FOR SELECT json_build_array(${values})::text AS values FROM ${quote(info.schema)}.${quote(t.name)} r`);
@@ -89,6 +92,7 @@ async function exportArchive(c, { now = new Date(), maxUpload = MAX_UPLOAD } = {
     await c.query('COMMIT'); transaction = false;
     const size = (await fsp.stat(file)).size;
     if (size>maxUpload) fail('النسخة المضغوطة تجاوزت حد رفع تليجرام؛ بقيت النسخة السابقة محفوظة.');
+    onProgress('verify');
     const verified = await readArchive(file);
     return {file,filename,size,...verified,cleanup:()=>fsp.rm(dir,{recursive:true,force:true})};
   } catch (e) {
