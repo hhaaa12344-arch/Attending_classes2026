@@ -77,6 +77,7 @@ function createBackups({pool,telegram,adminIds,clock=()=>new Date(),exporter=exp
         archive=await exporter(c,{now,onProgress:step=>{phase='export:'+step;}});
         if(stopped)return {stopped:true};
         const total=Object.values(archive.summary.counts).reduce((a,b)=>a+b,0);
+        logger.info?.('BACKUP_READY '+JSON.stringify({tables:archive.metadata.tables.length,rows:total,bytes:archive.size}));
         const caption='💾 آخر نسخة احتياطية لبيانات المعهد\n'+
           'وقت النسخ: '+new Intl.DateTimeFormat('ar-IQ',{timeZone:'Asia/Baghdad',dateStyle:'medium',timeStyle:'short'}).format(now)+' — بغداد\n'+
           `الجداول: ${archive.metadata.tables.length} | السجلات: ${total}\n`+

@@ -196,3 +196,20 @@ test('Telegram requests can be aborted on shutdown without an unbounded wait',as
   const request=telegram.callApi('editMessageMedia',{});
   telegram.abortPending();await assert.rejects(()=>request,/aborted/);assert.equal(signal.aborted,true);
 });
+
+test('service: restart immediately retries a failed upload without waiting for persisted backoff',async()=>{
+  const f=fakeService();f.setNow('2026-12-01T01:00:00Z');
+  await f.service.configure(42,true);
+  const logs=[];f.options.logger.error=(...args)=>logs.push(args.join(' '));
+  f.fail(Object.assign(Error('secret URL or database values'),{code:'ECONNRESET'}));
+  assert.equal((await f.service.run(true)).failed,true);
+  assert.equal((await f.service.run()).deferred,true);
+  assert.ok(logs.some(line=>line.includes('"phase":"upload"')&&line.includes('ECONNRESET')));
+  assert.ok(logs.every(line=>!line.includes('secret URL')));
+  f.fail(null);
+  let done;const completed=new Promise(resolve=>{done=resolve;});
+  const restarted=createBackups({...f.options,logger:{error(){},info:line=>{if(line.startsWith('BACKUP_SUCCESS '))done();}}});
+  restarted.start();
+  try{await completed;await restarted.stop();assert.ok((await restarted.status()).last_success_at);}
+  finally{await restarted.stop();}
+});

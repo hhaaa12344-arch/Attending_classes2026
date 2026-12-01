@@ -63,7 +63,7 @@ if (ADMIN_IDS.length === 0) {
 const bot = new Telegraf(BOT_TOKEN);
 // Dedicated sender keeps backups outside automatic UI message cleanup.
 const { BUTTON: BACKUP_BUTTON, initBackupSchema, createBackups } = require('./backups');
-const backupTelegram = require('./backups').boundedTelegram(new (require('telegraf').Telegram)(BOT_TOKEN));
+const backupTelegram = require('./backupTransport').createBackupTelegram(BOT_TOKEN);
 const backups = createBackups({pool:db.pool,telegram:backupTelegram,adminIds:ADMIN_IDS});
 const {STUDENT_BUTTON: GUIDE_BUTTON, ADMIN_BUTTON: GUIDE_ADMIN_BUTTON}=require('./studentGuideContent');
 const {initStudentGuideSchema,createStudentGuide}=require('./studentGuide');
