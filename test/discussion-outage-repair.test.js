@@ -138,3 +138,35 @@ test('durable sender still delivers incident notices with no expiry after 100 da
   const pending=(await db.pool.query("SELECT * FROM notification_outbox WHERE dedupe_key LIKE $1 AND status<>'sent'",[TAG+':%'])).rows;
   assert.equal(pending.length,0);
 });
+
+test('upgrades the restrictive student FK without deleting data; permanent deletion affects only that student',async()=>{
+  const {f,r}=await extraCase(),other=await student(f);
+  const confirmed=await repair.decide(r.id,f.teacher.chat,true);
+  await repair.attend(r.id,f.student.telegram_id);
+  await repair.attend(r.id,other.telegram_id);
+  // Reproduce the schema deployed before this fix and the production failure.
+  await db.pool.query(`ALTER TABLE discussion_repair_students DROP CONSTRAINT discussion_repair_students_student_id_fkey;
+    ALTER TABLE discussion_repair_students ADD CONSTRAINT discussion_repair_students_student_id_fkey
+      FOREIGN KEY(student_id) REFERENCES students(id) ON DELETE RESTRICT;`);
+  const receipts=(await db.pool.query('SELECT * FROM discussion_repair_students ORDER BY case_id,student_id')).rows;
+  const cases=(await db.pool.query('SELECT * FROM discussion_repair_cases ORDER BY id')).rows;
+  const otherAttendance=(await db.pool.query('SELECT * FROM mubahatha_attendance WHERE student_id=$1 ORDER BY id',[other.id])).rows;
+  await assert.rejects(db.hardDeleteStudent(f.student.id),e=>['23001','23503'].includes(e.code)&&e.constraint==='discussion_repair_students_student_id_fkey');
+  assert.ok(await db.getStudentById(f.student.id),'a failed delete leaves the student intact');
+
+  await initSchema(db.pool);await initSchema(db.pool);
+  assert.equal((await db.pool.query(`SELECT confdeltype FROM pg_constraint WHERE
+    conrelid='discussion_repair_students'::regclass AND conname='discussion_repair_students_student_id_fkey'`)).rows[0].confdeltype,'c');
+  assert.deepEqual((await db.pool.query('SELECT * FROM discussion_repair_students ORDER BY case_id,student_id')).rows,receipts,'migration and repeated startup retain every receipt');
+  assert.equal(await db.hardDeleteStudent(f.student.id),true);
+  assert.equal(await db.getStudentById(f.student.id),undefined);
+  assert.equal((await db.pool.query('SELECT * FROM discussion_repair_students WHERE student_id=$1',[f.student.id])).rows.length,0);
+  assert.equal((await db.pool.query('SELECT * FROM mubahatha_attendance WHERE student_id=$1',[f.student.id])).rows.length,0);
+  assert.equal((await db.pool.query('SELECT * FROM enrollments WHERE student_id=$1',[f.student.id])).rows.length,0);
+  assert.deepEqual((await db.pool.query('SELECT * FROM discussion_repair_students ORDER BY case_id,student_id')).rows,receipts.filter(x=>x.student_id!==f.student.id));
+  assert.deepEqual((await db.pool.query('SELECT * FROM discussion_repair_cases ORDER BY id')).rows,cases);
+  assert.deepEqual((await db.pool.query('SELECT * FROM mubahatha_attendance WHERE student_id=$1 ORDER BY id',[other.id])).rows,otherAttendance);
+  assert.ok(await studies.getSessionById(confirmed.sessionId));
+  await assert.rejects(db.pool.query('DELETE FROM discussion_repair_cases WHERE id=$1',[r.id]),e=>['23001','23503'].includes(e.code),'remaining receipt still protects its repair case');
+  assert.equal(await db.hardDeleteStudent(f.student.id),false,'deleting an already removed student is harmless');
+});

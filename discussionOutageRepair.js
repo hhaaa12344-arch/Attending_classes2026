@@ -26,10 +26,25 @@ async function initSchema(pool){
     );
     CREATE TABLE IF NOT EXISTS discussion_repair_students (
       case_id INTEGER NOT NULL REFERENCES discussion_repair_cases(id) ON DELETE RESTRICT,
-      student_id INTEGER NOT NULL REFERENCES students(id) ON DELETE RESTRICT,
+      student_id INTEGER NOT NULL REFERENCES students(id) ON DELETE CASCADE,
       telegram_id BIGINT NOT NULL, marked_at TIMESTAMPTZ,
       PRIMARY KEY(case_id,student_id)
-    );`);
+    );
+    -- A confirmed permanent student deletion must remove this student's repair
+    -- receipt too, just like their attendance/enrollment records. Keep the case,
+    -- teacher decision and every other student's receipt protected and intact.
+    DO $repair_student_delete$ BEGIN
+      IF EXISTS (SELECT 1 FROM pg_constraint
+        WHERE conrelid='discussion_repair_students'::regclass
+          AND conname='discussion_repair_students_student_id_fkey'
+          AND confdeltype<>'c') THEN
+        ALTER TABLE discussion_repair_students
+          DROP CONSTRAINT discussion_repair_students_student_id_fkey;
+        ALTER TABLE discussion_repair_students
+          ADD CONSTRAINT discussion_repair_students_student_id_fkey
+          FOREIGN KEY(student_id) REFERENCES students(id) ON DELETE CASCADE;
+      END IF;
+    END $repair_student_delete$;`);
 }
 function createDiscussionOutageRepair(pool){
   async function transaction(fn){
