@@ -93,6 +93,7 @@ function createAdminServer({db,studies,adminData,scheduler,botToken,adminIds,ori
         else if(route==='/one-time-cohort-move')result=await oneTimeCohortMove.status();
         else if(route==='/student-contact')result=await studentContact.search({actorId:actor.id,role:'admin',q:q.q||'',page:q.page||0});
         else if(/^\/student-contact\/\d+$/.test(route))result=await studentContact.history({actorId:actor.id,role:'admin',studentId:positiveInt(route.split('/')[2])});
+        else if((m=/^\/students\/(\d+)\/exams$/.exec(route)))result=await overrides.studentExams(positiveInt(m[1]));
         else if(/^\/students\/\d+\/missing-lessons$/.test(route))result=await overrides.studentMissingLessons(positiveInt(route.split('/')[2]));
         else if(/^\/students\/\d+$/.test(route)){const sid=positiveInt(route.split('/')[2]);result=await adminData.student(sid);result.reportGrants=await reportGrants.listForStudent(sid);}
         else if(route==='/leaves')result=await adminData.leaves(q);
@@ -416,6 +417,8 @@ function createAdminServer({db,studies,adminData,scheduler,botToken,adminIds,ori
         else if((m=/^\/students\/(\d+)\/late-attendance$/.exec(route))&&req.method==='POST')result=await overrides.studentLateAttendance(positiveInt(m[1]),body,actor.id);
         else if((m=/^\/lessons\/(\d+)\/attendance\/(\d+)\/remove$/.exec(route))&&req.method==='POST')
           result=await overrides.removeLessonAttendance(positiveInt(m[1]),positiveInt(m[2]),actor.id);
+        else if((m=/^\/students\/(\d+)\/exams\/(\d+)\/window$/.exec(route))&&req.method==='POST')
+          result=await overrides.reopenExam(positiveInt(m[2]),body,actor.id,positiveInt(m[1]));
         else if((m=/^\/exams\/(\d+)\/student-window$/.exec(route))&&req.method==='POST')result=await overrides.reopenExam(positiveInt(m[1]),body,actor.id);
         else if((m=/^\/exams\/(\d+)\/reopen-missing$/.exec(route))&&req.method==='POST')result=await overrides.reopenExamForMissing(positiveInt(m[1]),body,actor.id);
         else if((m=/^\/lessons\/(\d+)\/reopen$/.exec(route))&&req.method==='POST'){
