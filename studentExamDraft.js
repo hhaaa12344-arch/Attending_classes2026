@@ -4,8 +4,10 @@ function createStudentExamDraft(pool){
   const transactions=require('./academicTransactions').createAcademicTransactions(pool);
   async function get(attemptId,studentId){
     const attempt=(await pool.query(`SELECT a.id,a.exam_id,a.student_id,a.submitted_at,a.score,a.correct_count,a.total_questions,
-      e.exam_number,e.max_score,e.title,sub.name AS subject_name FROM exam_attempts a
+      e.exam_number,e.max_score,e.title,sub.name AS subject_name,
+      greatest(e.closes_at AT TIME ZONE 'UTC',w.closes_at) AS deadline FROM exam_attempts a
       JOIN exams e ON e.id=a.exam_id JOIN subjects sub ON sub.id=e.subject_id
+      LEFT JOIN exam_student_windows w ON w.exam_id=e.id AND w.student_id=a.student_id
       WHERE a.id=$1 AND a.student_id=$2`,[positiveInt(attemptId),positiveInt(studentId)])).rows[0];
     if(!attempt)throw appError('غير مصرح.','FORBIDDEN',403);
     if(attempt.submitted_at)return {attempt,questions:[],answered:0};
@@ -37,6 +39,9 @@ function createStudentExamDraft(pool){
   return {get,save,submit,finalizeExpired};
 }
 const optionsFor=q=>q.question_type==='tf'?['صح','خطأ']:(Array.isArray(q.options)?q.options:JSON.parse(q.options||'[]'));
+function deadlineText(attempt){
+  return attempt.deadline?'\n⏰ الإغلاق بتوقيت بغداد: '+new Date(attempt.deadline).toLocaleString('ar-IQ',{timeZone:'Asia/Baghdad',hour12:false})+'، ثم تُحتسب الإجابات المحفوظة تلقائيًا.':'';
+}
 function questionView(draft,questionId,limitText){
   const {questions,attempt}=draft;
   const index=questions.findIndex(q=>q.id===questionId),q=questions[index];
@@ -44,6 +49,7 @@ function questionView(draft,questionId,limitText){
   const view=require('./examQuestionView').buildExamQuestionView({header:`السؤال ${index+1} من ${questions.length}:`,prompt:q.prompt,
     options:optionsFor(q),callbackFor:i=>`stex_ans:${attempt.id}:${q.id}:${i}`,limitText});
   view.text+=q.answer!==null?`\n\nإجابتك المحفوظة: ${q.answer}\nيمكنك اختيار إجابة أخرى قبل التسليم.`:'\n\nلم تحفظ إجابة لهذا السؤال بعد.';
+  view.text+=deadlineText(attempt);
   const nav=[];
   if(index>0)nav.push({text:'⬅️ السابق',callback_data:`stex_go:${attempt.id}:${questions[index-1].id}`});
   if(index<questions.length-1)nav.push({text:'التالي ➡️',callback_data:`stex_go:${attempt.id}:${questions[index+1].id}`});
@@ -60,7 +66,7 @@ function reviewView(draft){
   const missing=questions.map((q,i)=>q.answer===null?i+1:null).filter(Boolean);
   const text=`📋 مراجعة إجابات الامتحان\n${attempt.subject_name} — الشهري ${attempt.exam_number}\n\nحُفظت إجابات ${answered} من ${questions.length} سؤالًا.`+
     (missing.length?`\nأسئلة لم تُجب عنها: ${missing.join('، ')}`:'\nأجبت عن جميع الأسئلة. لم يُسلَّم الامتحان بعد.')+
-    '\n\n✅ مجاب · ⬜ غير مجاب\nاضغط رقم أي سؤال لمراجعة إجابتك وتعديلها. تُحفظ التعديلات حتى تختار التسليم النهائي أو ينتهي وقت الامتحان.';
+    '\n\n✅ مجاب · ⬜ غير مجاب\nاضغط رقم أي سؤال لمراجعة إجابتك وتعديلها. تُحفظ التعديلات حتى تختار التسليم النهائي أو ينتهي وقت الامتحان.'+deadlineText(attempt);
   return {text,rows};
 }
 module.exports={createStudentExamDraft,questionView,reviewView,optionsFor};
