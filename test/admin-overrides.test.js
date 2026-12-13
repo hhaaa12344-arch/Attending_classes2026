@@ -248,3 +248,38 @@ test('reopening an exam for one student announces the future opening time to tha
   await ops.reopenExam(g.exam.id,futureWindow(g),42);
   assert.equal((await db.pool.query("SELECT 1 FROM notification_outbox WHERE dedupe_key LIKE $1",[`exam-reopen-student:${g.exam.id}:%`])).rowCount,0);
 });
+test('profile lists published exams only and grants a single timed window to the selected student',async()=>{
+  const f=await examFixture(),student=f.students[0],root=`/students/${student.id}/exams`,route=root+'/'+f.exam.id+'/window';
+  const params={studentId:f.students[1].id,subjectId:f.subject.id,minutes:45,opensAt:null};
+  await db.pool.query(`INSERT INTO exams(subject_id,stage_season_id,exam_number,opens_at,closes_at,available_hours,status)
+    VALUES($1,$2,2,now(),now()+interval '1 hour',1,'draft'),($1,$2,3,now(),now()+interval '1 hour',1,'cancelled')`,[f.subject.id,f.ss]);
+  for(const [path,method] of [[root,'GET'],[route,'POST']])assert.equal((await request(path,params,method,false)).status,401);
+  const list=await request(root,null,'GET');assert.equal(list.status,200);assert.equal(list.data.length,1);
+  assert.equal(list.data[0].state,'eligible');assert.equal(list.data[0].total,2);assert.equal(list.data[0].answered,0);
+  for(const minutes of [0,0.5,-1,43201,null])assert.equal((await request(route,{...params,minutes})).status,400);
+  const saved=await request(route,params);assert.equal(saved.status,200,JSON.stringify(saved.data));
+  assert.equal(saved.data.student_id,student.id);
+  assert.equal(Date.parse(saved.data.closes_at)-Date.parse(saved.data.opens_at),45*60000);
+  assert.equal((await request(route,params)).status,409);
+  assert.equal((await ops.studentExams(student.id))[0].state,'personal');
+  assert.equal(await studies.isExamAvailable(f.exam.id,student.id),true);
+  assert.equal(await studies.isExamAvailable(f.exam.id,f.students[1].id),false);
+  assert.equal((await db.pool.query("SELECT after_data->>'source' AS source FROM admin_audit_log WHERE action='reopen_student_exam' AND entity_id=$1",[f.exam.id])).rows[0].source,'student_profile');
+});
+test('a stale student profile cannot reopen a graded incomplete attempt or overwrite a future window',async()=>{
+  const f=await examFixture(),student=f.students[0],route=`/students/${student.id}/exams/${f.exam.id}/window`;
+  const body={subjectId:f.subject.id,minutes:30,opensAt:new Date(Date.now()+3600000).toISOString()};
+  const a=(await db.pool.query(`INSERT INTO exam_attempts(exam_id,student_id,submitted_at,score,total_questions) VALUES($1,$2,now(),2.5,2) RETURNING id`,[f.exam.id,student.id])).rows[0];
+  await db.pool.query("INSERT INTO exam_answers(attempt_id,question_id,answer) VALUES($1,$2,'صح'),($1,$3,NULL)",[a.id,f.qs[0].id,f.qs[1].id]);
+  const [row]=await ops.studentExams(student.id);assert.equal(row.state,'submitted');assert.equal(row.answered,1);
+  assert.equal((await request(route,body)).status,409);
+  assert.equal(Number((await studies.getAttemptById(a.id)).score),2.5);
+  const other=f.students[1].id,otherRoute=`/students/${other}/exams/${f.exam.id}/window`;
+  assert.equal((await request(otherRoute,body)).status,200);
+  assert.equal((await ops.studentExams(other))[0].state,'scheduled');
+  assert.equal((await request(otherRoute,{...body,opensAt:null})).status,409);
+  assert.equal(await studies.isExamAvailable(f.exam.id,other),false);
+  await db.pool.query("UPDATE stage_seasons SET is_active=false WHERE id=$1",[f.ss]);
+  assert.deepEqual(await ops.studentExams(other),[]);
+  assert.equal((await request(otherRoute,body)).status,409);
+});
