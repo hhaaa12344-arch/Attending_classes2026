@@ -1,8 +1,7 @@
 'use strict';
 const {positiveInt,pageOptions,appError}=require('./integrity');
 
-function windowDates(body) {
-  const parse=value=>{
+function parseWindowTime(value) {
     if(typeof value!=='string'||!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d{1,3})?)?(?:Z|[+-]\d{2}:\d{2})$/.test(value))
       throw appError('أدخل بداية ونهاية صريحتين مع المنطقة الزمنية.');
     const d=new Date(value);
@@ -11,8 +10,9 @@ function windowDates(body) {
       ||Number(value.slice(11,13))>23||Number(value.slice(14,16))>59||(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:/.test(value)&&Number(value.slice(17,19))>59))
       throw appError('الوقت أو التاريخ غير صالح.');
     return d;
-  };
-  const start=parse(body.opensAt),end=parse(body.closesAt);
+}
+function windowDates(body) {
+  const start=parseWindowTime(body.opensAt),end=parseWindowTime(body.closesAt);
   if(end<=start)throw appError('نهاية النافذة يجب أن تكون بعد بدايتها.');
   return {start,end};
 }
@@ -29,7 +29,7 @@ function createAdminOverrides(pool) {
   async function parent(c,kind,id,lock=false) {
     const table=kind==='lesson'?'effective_lessons':'exams';
     const row=(await c.query(`SELECT p.*,sub.name AS subject_name,ss.stage_id,ss.is_active AS season_active,
-      sg.is_active AS stage_active FROM ${table} p JOIN subjects sub ON sub.id=p.subject_id
+      sg.is_active AS stage_active,sg.stage_type FROM ${table} p JOIN subjects sub ON sub.id=p.subject_id
       JOIN stage_seasons ss ON ss.id=p.stage_season_id AND ss.stage_id=sub.stage_id
       JOIN stages sg ON sg.id=ss.stage_id WHERE p.id=$1 ${lock?'FOR UPDATE OF p FOR SHARE OF ss,sg,sub':''}`,[positiveInt(id)])).rows[0];
     if(!row)throw appError('الدرس أو الامتحان غير موجود.','NOT_FOUND',404);
@@ -192,11 +192,46 @@ function createAdminOverrides(pool) {
       return {added,existing};
     });
   }
-  async function reopenExam(id,body,actor) {
-    const studentId=positiveInt(body.studentId),subjectId=positiveInt(body.subjectId);
-    const {start,end}=windowDates(body),note=noteValue(body.note);
+  async function studentExams(studentId) {
+    const {enrollmentSql}=require('./examAccess');
+    return (await pool.query(`SELECT e.id,e.subject_id,sub.name AS subject_name,e.exam_number,e.title,
+        e.opens_at,e.closes_at,a.submitted_at,a.id IS NOT NULL AS started,
+        w.opens_at AS private_start,w.closes_at AS private_end,
+        (SELECT count(*)::int FROM exam_questions WHERE exam_id=e.id) AS total,
+        (SELECT count(*)::int FROM exam_answers WHERE attempt_id=a.id AND nullif(trim(answer),'') IS NOT NULL) AS answered,
+        CASE WHEN a.submitted_at IS NOT NULL THEN 'submitted'
+             WHEN w.opens_at>now() THEN 'scheduled'
+             WHEN w.closes_at>now() THEN 'personal'
+             WHEN e.opens_at>now() THEN 'upcoming'
+             WHEN e.closes_at>now() THEN 'open'
+             ELSE 'eligible' END AS state
+      FROM students st JOIN enrollments en ON en.student_id=st.id
+      JOIN stage_seasons ss ON ss.id=en.stage_season_id
+      JOIN stages sg ON sg.id=ss.stage_id AND sg.is_active AND sg.stage_type<>'lessons_only'
+      JOIN exams e ON e.stage_season_id=ss.id AND e.status='published'
+      JOIN subjects sub ON sub.id=e.subject_id AND sub.stage_id=ss.stage_id
+      LEFT JOIN exam_attempts a ON a.exam_id=e.id AND a.student_id=st.id
+      LEFT JOIN exam_student_windows w ON w.exam_id=e.id AND w.student_id=st.id
+      WHERE st.id=$1 AND ${enrollmentSql}
+      ORDER BY sub.name,sub.id,e.exam_number`,[positiveInt(studentId)])).rows;
+  }
+  async function reopenExam(id,body,actor,profileStudentId=null) {
+    const profile=profileStudentId!==null;
+    const studentId=positiveInt(profile?profileStudentId:body.studentId),subjectId=positiveInt(body.subjectId);
+    const note=noteValue(body.note);
+    const dates=profile?null:windowDates(body);
     return transaction(async c=>{
       const exam=await parent(c,'exam',id,true);
+      let start=dates?.start,end=dates?.end;
+      if(profile){
+        if(exam.stage_type==='lessons_only')throw appError('هذه المرحلة مخصصة للدروس فقط.');
+        if(!Number.isInteger(body.minutes)||body.minutes<1||body.minutes>43200)
+          throw appError('أدخل مدة صحيحة بين دقيقة واحدة و30 يومًا.');
+        const now=(await c.query('SELECT clock_timestamp() AS ts')).rows[0].ts;
+        start=body.opensAt===null?now:parseWindowTime(body.opensAt);
+        if(start<now)throw appError('اختر وقتًا قادمًا أو اختر الفتح الآن.');
+        end=new Date(start.getTime()+body.minutes*60000);
+      }
       if(exam.subject_id!==subjectId)throw appError('الامتحان لا ينتمي للمادة المختارة.');
       if(exam.status!=='published')throw appError('لا يمكن فتح امتحان غير منشور.');
       if(!(await c.query('SELECT 1 FROM exams WHERE id=$1 AND closes_at<=now() AND $2::timestamptz>now() AND $3::timestamptz>=closes_at',
@@ -204,7 +239,11 @@ function createAdminOverrides(pool) {
       await validateStudents(c,exam,[studentId]);
       const before=(await c.query('SELECT * FROM exam_student_windows WHERE exam_id=$1 AND student_id=$2',[id,studentId])).rows[0]||null;
       const attempt=(await c.query('SELECT * FROM exam_attempts WHERE exam_id=$1 AND student_id=$2 FOR UPDATE',[id,studentId])).rows[0];
+      // A stale profile must never replace a live/future window or unset a recorded grade.
+      if(profile&&before&&(await c.query('SELECT $1::timestamptz>now() AS pending',[before.closes_at])).rows[0].pending)
+        throw appError('يوجد موعد خاص قائم لهذا الطالب. حدّث قائمة الامتحانات.','WINDOW_EXISTS',409);
       if(attempt?.submitted_at){
+        if(profile)throw appError('سبق تسليم هذا الامتحان. لا يمكن فتحه من ملف الطالب.','ALREADY_SUBMITTED',409);
         const counts=(await c.query(`SELECT (SELECT COUNT(*) FROM exam_questions WHERE exam_id=$1)::int AS total,
           (SELECT COUNT(*) FROM exam_answers WHERE attempt_id=$2)::int AS answered`,[id,attempt.id])).rows[0];
         if(counts.answered>=counts.total)throw appError('الطالب أكمل هذا الامتحان وسلّمه؛ لا يمكن إنشاء محاولة ثانية.','ALREADY_SUBMITTED',409);
@@ -218,7 +257,7 @@ function createAdminOverrides(pool) {
       // إعلان فوري للطالب بموعد فتح الامتحان له؛ زر الدخول يصله عند بدء النافذة من إشعارات الامتحان.
       // النافذة التي تبدأ الآن لا تحتاج إعلانًا مسبقًا لأن إشعار «فُتح لك الامتحان» يصل بزره مباشرة.
       let announced=0;
-      if(start>new Date()){
+      if(profile?body.opensAt!==null:start>new Date()){
         const student=(await c.query('SELECT telegram_id FROM students WHERE id=$1 AND is_active=true AND telegram_id IS NOT NULL',[studentId])).rows[0];
         if(student){
           const fmt=d=>d.toLocaleString('ar-IQ',{timeZone:'Asia/Baghdad',hour12:false});
@@ -229,7 +268,7 @@ function createAdminOverrides(pool) {
             student.telegram_id,JSON.stringify([text,{}]),end])).rowCount;
         }
       }
-      await audit(c,actor,'reopen_student_exam','exam',exam.id,{window:before,attempt:attempt||null},{...result,announced});
+      await audit(c,actor,'reopen_student_exam','exam',exam.id,{window:before,attempt:attempt||null},{...result,announced,...(profile?{source:'student_profile'}:{})});
       return result;
     });
   }
@@ -268,6 +307,6 @@ function createAdminOverrides(pool) {
       return {studentCount:affected.length,notified:notices.rowCount,opensAt:start,closesAt:end};
     });
   }
-  return {options,correctSubject,lateAttendance,lessonAttendance,removeLessonAttendance,reopenExam,reopenExamForMissing,studentMissingLessons,studentLateAttendance};
+  return {options,studentExams,correctSubject,lateAttendance,lessonAttendance,removeLessonAttendance,reopenExam,reopenExamForMissing,studentMissingLessons,studentLateAttendance};
 }
 module.exports={createAdminOverrides,windowDates};
