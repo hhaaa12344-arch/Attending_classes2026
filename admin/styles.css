@@ -280,3 +280,10 @@ dialog>header h2{margin:0;font-size:1.05rem}
 .schedule-double{margin-inline-start:4px;min-width:30px;height:46px;border:1px dashed var(--line-strong,#c9d2de);border-radius:8px;background:transparent;cursor:pointer;font-size:13px;padding:0 4px}
 .schedule-double.checked{background:#fff3e0;border:1px solid #ef6c00;color:#e65100;font-weight:800}
 .schedule-double[hidden]{display:none}
+
+.profile-exam{border:1px solid var(--line);border-radius:var(--radius);padding:.9rem;margin:.7rem 0;overflow-wrap:anywhere}
+.profile-exam .tag{margin-inline-start:.5rem}
+.profile-exam p{margin:.45rem 0}
+.profile-exam summary{color:var(--accent-dark);cursor:pointer;font-weight:700;padding:.5rem 0}
+.profile-window{display:grid;gap:.8rem;margin-top:.6rem}
+.profile-window input{min-width:0;width:100%}

@@ -5199,11 +5199,19 @@ bot.action(/^stex_review:(\d+)$/,async ctx=>{
 // Exam answers stay editable drafts until an explicit, confirmed final submission.
 const studentExamDraft=require('./studentExamDraft').createStudentExamDraft(db.pool);
 async function showExamResult(ctx,result,examId,expired=false){
-  const exam=await studies.getExamById(examId);
+  const info=(await db.pool.query(`SELECT e.max_score,
+      (SELECT count(*)::int FROM exam_answers WHERE attempt_id=a.id AND nullif(trim(answer),'') IS NOT NULL) AS answered,
+      a.submitted_at>=greatest(e.closes_at,w.closes_at AT TIME ZONE 'UTC') AS at_deadline
+    FROM exam_attempts a JOIN exams e ON e.id=a.exam_id
+    LEFT JOIN exam_student_windows w ON w.exam_id=e.id AND w.student_id=a.student_id
+    WHERE a.id=$1 AND e.id=$2 AND a.student_id=$3`,[result.id,examId,result.student_id])).rows[0];
+  const recorded=new Date(result.submitted_at).toLocaleString('ar-IQ',{timeZone:'Asia/Baghdad',hour12:false});
   return editDiscussionMessage(ctx,
-    `${expired?'⏰ انتهت مهلة الامتحان وسُلّم بما أجبت عنه.':'✅ انتهى الامتحان وسُلّم.'}\n\n`+
-    `📊 درجتك: ${Number(result.score)} من ${Number(exam?.max_score||5)}\n`+
-    `الإجابات الصحيحة: ${Number(result.correct_count)} من ${Number(result.total_questions)}\n\n`+
+    `${(info?.at_deadline??expired)?'⏰ انتهت مهلة الامتحان واحتُسبت الإجابات المحفوظة.':'✅ سُجّل تسليم الامتحان.'}\n`+
+    `🕓 وقت تسجيل التسليم بتوقيت بغداد: ${recorded}\n`+
+    `الإجابات المحفوظة: ${info?.answered??'—'} من ${Number(result.total_questions)}\n`+
+    `الإجابات الصحيحة: ${Number(result.correct_count)} من ${Number(result.total_questions)}\n`+
+    `📊 درجتك: ${Number(result.score)} من ${Number(info?.max_score||5)}\n\n`+
     'لا يمكن تعديل الإجابات بعد التسليم.');
 }
 async function examDraftError(ctx,err,attemptId,student){

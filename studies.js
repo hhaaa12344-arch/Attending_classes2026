@@ -1452,8 +1452,12 @@ async function cancelExam(examId, actorId, reason = '') {
 const getExamResults = (examId) =>
   pool
     .query(
-      `SELECT st.id AS student_id, st.full_name, a.score, a.correct_count, a.total_questions, a.submitted_at
+      `SELECT st.id AS student_id, st.full_name, a.score, a.correct_count, a.total_questions, a.submitted_at,
+          (SELECT count(*)::int FROM exam_answers WHERE attempt_id=a.id AND nullif(trim(answer),'') IS NOT NULL) AS answered,
+          a.submitted_at>=greatest(e.closes_at,w.closes_at AT TIME ZONE 'UTC') AS at_deadline
        FROM exam_attempts a JOIN students st ON st.id=a.student_id
+       JOIN exams e ON e.id=a.exam_id
+       LEFT JOIN exam_student_windows w ON w.exam_id=a.exam_id AND w.student_id=a.student_id
        WHERE a.exam_id=$1 ORDER BY a.score DESC NULLS LAST, st.full_name`,
       [examId]
     )

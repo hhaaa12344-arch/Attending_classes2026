@@ -119,3 +119,18 @@ test('deadline sweep submits only review-mode attempts, respects future extensio
   assert.equal((await studies.getAttemptById(legacy.attempt.id)).submitted_at,null);
   assert.equal(await drafts.finalizeExpired(),0);
 });
+test('after the sweep a previous button shows the saved answer count and Baghdad submission time',async()=>{
+  const f=await fixture();await drafts.save(f.attempt.id,f.qs[0].id,'صح',f.st.id);
+  const d=await drafts.get(f.attempt.id,f.st.id);
+  assert.match(reviewView(d).text,/الإغلاق بتوقيت بغداد/);
+  assert.match(questionView(d,f.qs[1].id,x=>x).text,/الإغلاق بتوقيت بغداد/);
+  await db.pool.query("UPDATE exams SET closes_at=now()-interval '1 minute' WHERE id=$1",[f.exam.id]);
+  await drafts.finalizeExpired();
+  const [detail]=await studies.getExamResults(f.exam.id);
+  assert.equal(detail.answered,1);assert.equal(detail.at_deadline,true);
+  const saved=await studies.getAttemptById(f.attempt.id);
+  await click(f.st,`stex_check:${f.attempt.id}`);
+  const result=sent.find(x=>x.text?.includes('وقت تسجيل التسليم'));
+  assert.ok(result);assert.match(result.text,/انتهت مهلة الامتحان/);assert.match(result.text,/الإجابات المحفوظة: 1 من 2/);
+  assert.ok(result.text.includes(saved.submitted_at.toLocaleString('ar-IQ',{timeZone:'Asia/Baghdad',hour12:false})));
+});
