@@ -501,3 +501,36 @@ test('admin lesson management removes one selected student attendance',async()=>
     await until(()=>w.document.querySelector('#dialog-notice').textContent.includes('حُذف حضور الطالب'));
   }finally{dom.window.close();}
 });
+test('profile exam action from search groups subjects, protects submitted work and saves one Baghdad appointment',async()=>{
+  const {w,dom,click,until}=await setup();
+  try{
+    const original=w.fetch,doc=w.document,el=s=>doc.querySelector(s),posts=[];
+    const row={id:81,exam_number:1,subject_id:9,subject_name:'المنطق',answered:0,total:10,state:'eligible',closes_at:'2026-01-01T10:00:00Z'};
+    const rows=[row,{...row,id:82,exam_number:2,state:'submitted',answered:7,submitted_at:row.closes_at},
+      {...row,id:83,subject_id:10,subject_name:'الفقه <img src=x>',state:'open'}];
+    w.fetch=async(url,opt)=>{
+      const ok=data=>({ok:true,status:200,json:async()=>data});
+      if(url.startsWith('/api/admin/students?'))return ok({rows:[{id:1,stage_id:1,full_name:'طالب اختبار',is_active:true}],total:1});
+      if(url==='/api/admin/students/1/exams')return ok(rows);
+      if(url==='/api/admin/students/1/exams/81/window'){
+        const data=JSON.parse(opt.body);posts.push(data);
+        Object.assign(row,{state:'scheduled',private_start:data.opensAt,private_end:'2031-02-01T11:45:00Z'});
+        return ok({opens_at:row.private_start,closes_at:row.private_end});
+      }
+      return original(url,opt);
+    };
+    await until(()=>el('.stage-card'));click('[data-action="student-search"]');
+    el('#student-search-form input').value='طالب';el('#student-search-form').requestSubmit();
+    await until(()=>el('[data-action="search-student"]'));click('[data-action="search-student"]');
+    await until(()=>el('[data-action="profile-exams"]'));click('[data-action="profile-exams"]');
+    await until(()=>el('.profile-window'));assert.equal(doc.querySelectorAll('.profile-window').length,1);
+    assert.equal(doc.querySelectorAll('#dialog-body h3').length,2);assert.equal(el('#dialog-body img'),null);
+    assert.match(el('#dialog-body').textContent,/7 من 10/);
+    const form=el('.profile-window');form.elements.start.value='2031-02-01T14:00';form.elements.minutes.value='45';
+    w.confirm=()=>false;form.requestSubmit();await new Promise(r=>setTimeout(r,5));assert.equal(posts.length,0);
+    w.confirm=()=>true;form.requestSubmit();
+    await until(()=>el('#dialog-body').textContent.includes('موعد خاص قادم'));
+    assert.deepEqual(posts,[{subjectId:9,opensAt:'2031-02-01T14:00:00+03:00',minutes:45,note:''}]);
+    assert.equal(el('.profile-window'),null);
+  }finally{dom.window.close();}
+});
