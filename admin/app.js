@@ -136,7 +136,7 @@ async function loadStudentSearch(){
     if(n!==sequence)return;
     body=table(['الطالب','المرحلة','الحالة','الإجراء'],data.rows.map(st=>[esc(st.full_name)+(st.same_name_active_others?' <span class="tag">⚠️ اسم مكرر</span>':''),esc(st.stage_name),`<span class="tag ${st.is_active?'ok':''}">${st.is_active?'نشط':'مؤرشف'}</span>`,button('بياناته وحضوره','search-student',`data-id="${st.id}" data-stage="${st.stage_id}"`,'primary')]))+pager(data.total);
   }else body=empty('ابدأ بكتابة اسم الطالب','اكتب حرفين على الأقل من أي جزء من الاسم. يبحث في جميع مراحل المعهد، ولا تؤثر الهمزة والتاء المربوطة في النتيجة.');
-  setContent(head('البحث عن طالب','ابحث في كل مراحل المعهد، وافتح ملف الطالب لترى الدروس التي لم يُسجَّل حضورها وتسجّلها له.')+
+  setContent(head('البحث عن طالب','ابحث في كل مراحل المعهد، وافتح ملف الطالب لإدارة حضوره وامتحاناته الشهرية.')+
     `<form id="student-search-form" class="toolbar"><label>اسم الطالب<input name="q" value="${esc(studentSearch.q)}" placeholder="أي جزء من الاسم" maxlength="150" autocomplete="off"></label><label class="compact">الحالة<select name="status">${Object.entries({all:'الجميع',active:'نشطون',archived:'مؤرشفون'}).map(([v,t])=>`<option value="${v}" ${studentSearch.status===v?'selected':''}>${t}</option>`).join('')}</select></label><button class="primary" type="submit">بحث</button></form>`+body);
 }
 // الدروس التي ينقصها حضور الطالب بحسب تقريره نفسه، مع تسجيلها حضورًا إداريًا متأخرًا.
@@ -345,10 +345,60 @@ async function renderScheduleMatrix(){
   if(n===sequence)setContent(head('جداول المباحثات','الأوقات بتوقيت بغداد. اضغط + لإضافة موعد أو ✓ لإيقافه؛ يظهر وقت كل موعد بالدقيقة.')+body);
 }
 function dialog(title,html){if(busy&&dismissedWhileBusy)return;clearNotice();$('#dialog-title').textContent=title;$('#dialog-body').innerHTML=html;if(!$('#detail').open)$('#detail').showModal();}
+async function showStudentExams(st){
+  const n=++dialogSequence,rows=await api('/students/'+st.id+'/exams');
+  if(n!==dialogSequence||currentStudent!==st)return;
+  const subjects=new Map();
+  for(const row of rows){
+    if(!subjects.has(row.subject_id))subjects.set(row.subject_id,[]);
+    subjects.get(row.subject_id).push(row);
+  }
+  const back=button('العودة إلى ملف الطالب','student',`data-id="${st.id}"`);
+  const states={submitted:'أُغلقت المحاولة',scheduled:'موعد خاص قادم',personal:'مفتوح للطالب',upcoming:'لم يبدأ',open:'مفتوح للجميع',eligible:'لم يمتحن'};
+  const sections=[...subjects.values()].map(group=>`<section class="detail-section"><h3>${esc(group[0].subject_name)}</h3>`+
+    group.map(r=>{
+      const eligible=r.state==='eligible',personal=['scheduled','personal'].includes(r.state);
+      const label=eligible&&r.started?'بدأ ولم يسلّم':states[r.state];
+      const timing=r.submitted_at?'سُجّل التسليم في '+stamp(r.submitted_at):personal?
+        'موعد الطالب من '+stamp(r.private_start)+' إلى '+stamp(r.private_end):
+        eligible?'انتهى الوقت في '+stamp(r.private_end||r.closes_at):'من '+stamp(r.opens_at)+' إلى '+stamp(r.closes_at);
+      const title='الشهري '+r.exam_number+(r.title?' · '+r.title:'');
+      return `<article class="profile-exam"><div><strong>${esc(title)}</strong>
+        <span class="tag ${eligible?'warn':personal?'info':'ok'}">${esc(label)}</span></div>
+        <p class="subtle">${esc(timing)} · الإجابات المحفوظة ${esc(r.answered)} من ${esc(r.total)}</p>`+
+        (eligible?`<details><summary>${r.started?'إتاحة استكمال المحاولة':'فتح الامتحان لهذا الطالب'}</summary>
+          <form class="profile-window" data-exam="${r.id}" data-student="${st.id}" data-subject="${r.subject_id}" data-label="${esc(r.subject_name+' · الشهري '+r.exam_number)}">
+          <div class="form-grid"><label>البداية بتوقيت بغداد (اتركها فارغة للفتح الآن)<input type="datetime-local" name="start"></label>
+          <label>مدة الإتاحة بالدقائق<input name="minutes" type="number" min="1" max="43200" required placeholder="مثلاً 60"></label></div>
+          <label>ملاحظة اختيارية<input name="note" maxlength="500"></label>
+          <div class="form-actions"><button class="primary">تأكيد الموعد</button></div></form></details>`:'')+'</article>';
+    }).join('')+'</section>').join('');
+  dialog('الامتحانات الشهرية · '+st.full_name,back+
+    `<p>${esc(st.stage_name)} · رقم الطالب ${esc(st.id)} · الموسم الحالي</p>`+
+    (sections?'<p class="subtle">بتوقيت بغداد. تبدأ المدة من وقت الفتح، وتبقى الإجابات المحفوظة. يُشعَر الطالب عبر البوت.</p>'+sections:
+      '<p>لا توجد امتحانات منشورة لهذا الطالب في الموسم الحالي.</p>'));
+  $('#detail').scrollTop=0;
+}
+async function saveProfileWindow(form,body){
+  const st=currentStudent,{student,exam,subject,label}=form.dataset;
+  if(!st||String(st.id)!==student||!st.is_active||currentStage?.is_historical||currentSeasonId)throw Error('أعد فتح ملف الطالب في الموسم الحالي.');
+  const minutes=Number(body.minutes),opensAt=body.start?body.start+':00+03:00':null;
+  if(!Number.isInteger(minutes)||minutes<1||minutes>43200)throw Error('أدخل مدة من دقيقة إلى 30 يومًا.');
+  if(opensAt&&!Number.isFinite(Date.parse(opensAt)))throw Error('أدخل وقتًا صحيحًا.');
+  const when=opensAt?stamp(opensAt)+' إلى '+stamp(new Date(Date.parse(opensAt)+minutes*60000)):'الآن';
+  if(!await confirmAction(`فتح ${label} للطالب ${st.full_name} (#${student}) فقط، ${when} لمدة ${minutes} دقيقة بتوقيت بغداد وإشعاره؟`))return;
+  const saved=await api(`/students/${student}/exams/${exam}/window`,{subjectId:Number(subject),opensAt,minutes,note:body.note},'POST');
+  form.remove();
+  const message=`حُفظ موعد ${label} من ${stamp(saved.opens_at)} إلى ${stamp(saved.closes_at)} بتوقيت بغداد.`;
+  try{if(!dismissedWhileBusy)await showStudentExams(st);}
+  catch{notify(message+' تعذّر تحديث القائمة. أعد فتحها للتحقق.');return;}
+  notify(message);
+}
 async function showStudent(id){
   const n=++dialogSequence;const [st,missing]=await Promise.all([api('/students/'+id),api('/students/'+id+'/missing-lessons').catch(()=>null)]);if(n!==dialogSequence)return;currentStudent=st;const ro=Boolean(currentStage?.is_historical);
   const budget=st.activity?.approvedLeaveDays||0;const pending=st.leaves.filter(l=>l.status==='pending'&&!l.is_exception&&l.stage_season_id===st.activity?.stageSeasonId).reduce((sum,l)=>sum+Number(l.days),0);
   dialog(st.full_name,`<p class="subtle">${esc(st.stage_name)} · ${st.is_active?'نشط':'مؤرشف'} · ${st.official_confirmed_at?'أكّد التسجيل الرسمي':'لم يؤكد التسجيل الرسمي'}${ro?' · عرض بيانات موسم أرشيفي':''}</p><p><strong>تاريخ الانضمام إلى البوت:</strong> ${stamp(st.created_at)}</p>`+
+    (ro||currentSeasonId||!st.is_active||currentStage?.stage_type==='lessons_only'?'':button('📝 الامتحانات الشهرية','profile-exams',`data-student="${st.id}"`,'primary')+' ')+
     button('💬 التواصل مع هذا الطالب','contact-student',`data-id="${st.id}" data-name="${esc(st.full_name)}" data-telegram="${esc(st.telegram_id||'')}"`)+
     (ro?'':`<form id="edit-student"><label>الاسم الرباعي<input name="fullName" value="${esc(st.full_name)}" maxlength="200" required></label><div class="form-actions"><button class="primary">حفظ الاسم</button>${button(st.is_active?'أرشفة الطالب':'إعادة تفعيل الطالب','archive',`data-id="${st.id}" data-active="${!st.is_active}"`,st.is_active?'danger':'')}</div></form>`+
     `<section class="detail-section"><h3>المرحلة الدراسية</h3><form id="move-stage" class="toolbar"><label>النقل إلى مرحلة<select name="stageId" required>${stages.filter(s=>s.is_active&&s.stage_season_id).map(s=>`<option value="${s.id}" ${s.id===st.stage_id?'selected':''}>${esc(s.name)}</option>`).join('')}</select></label><button>نقل الطالب</button></form></section>`)+
@@ -403,7 +453,7 @@ async function showExam(id){
     (exam.status==='published'&&!currentStage?.is_historical&&new Date(exam.closes_at)<=new Date()?`<div class="form-actions">${button('إعادة فتح لطالب محدد','exam-student-window',`data-id="${exam.id}"`,'primary')}</div>`:'')+
     (exam.status==='published'&&!currentStage?.is_historical&&new Date(exam.closes_at)<=new Date()?`<form id="reopen-missing-exam" class="detail-section"><h3>🕓 إعادة فتح الامتحان للطلبة الذين لم يمتحنوا</h3><p class="subtle">تُفتح الفرصة للطلبة المسجلين الذين لم يُسلّموا امتحانهم، ولا تُغيّر درجات الممتحنين. تُرسل لهم رسالة بالموعد وزر أداء عند بداية النافذة.</p><div class="form-grid"><label>بداية الفتح بتوقيت بغداد<input name="opensAt" type="datetime-local" required></label><label>نهاية الفتح بتوقيت بغداد<input name="closesAt" type="datetime-local" required></label><label>ملاحظة اختيارية<input name="note" maxlength="500"></label></div><div class="form-actions"><button class="primary">إعادة الفتح وإشعار الطلبة</button></div></form>`:'')+
     ((exam.studentWindows||[]).length?'<h3>نوافذ الفتح الخاصة بالطلبة — بتوقيت بغداد</h3>'+table(['الطالب','بداية الفتح','نهاية الفتح','الملاحظة','المسؤول'],exam.studentWindows.map(w=>[esc(w.full_name),stamp(w.opens_at),stamp(w.closes_at),esc(w.note||'—'),esc(w.created_by)])):'')+
-    `<section class="detail-section"><h3>📊 الطلبة الممتحنون ودرجاتهم (${(exam.results||[]).filter(r=>r.submitted_at).length})</h3><p class="subtle">تظهر النتائج حتى لو كان الامتحان ما زال مفتوحًا. المحاولات قيد الإنجاز تظهر دون درجة.</p>${table(['الطالب','الحالة','الدرجة','الإجابات الصحيحة','تاريخ التسليم'],(exam.results||[]).map(r=>[esc(r.full_name),r.submitted_at?'سلّم الامتحان':'قيد الإنجاز',r.submitted_at?`${r.score == null ? "—" : esc(Number(r.score))} / ${esc(Number(exam.max_score))}`:'—',r.submitted_at?`${esc(r.correct_count)} / ${esc(r.total_questions)}`:'—',stamp(r.submitted_at)]))}</section>`+
+    `<section class="detail-section"><h3>📊 الطلبة الممتحنون ودرجاتهم (${(exam.results||[]).filter(r=>r.submitted_at).length})</h3><p class="subtle">تظهر النتائج حتى لو كان الامتحان ما زال مفتوحًا. المحاولات قيد الإنجاز تظهر دون درجة.</p>${table(['الطالب','الحالة','الدرجة','الإجابات المحفوظة','الإجابات الصحيحة','وقت تسجيل التسليم بتوقيت بغداد'],(exam.results||[]).map(r=>[esc(r.full_name),!r.submitted_at?'قيد الإنجاز':r.at_deadline?'انتهى الوقت':'سُلّم خلال الوقت',r.submitted_at?`${r.score == null ? "—" : esc(Number(r.score))} / ${esc(Number(exam.max_score))}`:'—',r.answered==null?'—':`${esc(r.answered)} / ${esc(r.total_questions)}`,r.submitted_at?`${esc(r.correct_count)} / ${esc(r.total_questions)}`:'—',stamp(r.submitted_at)]))}</section>`+
     table(['رقم السؤال للطالب','السؤال','الخيارات','الصحيح','الإجراء'],exam.questions.map(q=>[esc(q.display_no),esc(q.prompt),esc((q.options||['صح','خطأ']).join(' / ')),esc(q.correct_answer),editable?button('تعديل','edit-question',`data-id="${q.id}"`)+button('حذف','remove-question',`data-id="${q.id}"`):(exam.status==='published'&&!currentStage?.is_historical?button('تصحيح الإجابة','correct-question',`data-id="${q.id}"`)+button('استبعاد السؤال وإعادة حساب الدرجات','correct-remove-question',`data-id="${q.id}"`):'محمي')]))+
     (editable?`<form id="exam-question" class="detail-section"><h3>إضافة سؤال</h3><label>النوع<select name="type"><option value="tf">صح أو خطأ</option><option value="mcq">اختيار من متعدد</option></select></label><label>نص السؤال<textarea name="prompt" maxlength="3000" required></textarea></label><label>الخيارات: كل خيار في سطر (للاختيار المتعدد فقط)<textarea name="options"></textarea></label><label>الإجابة الصحيحة بالنص المطابق للخيار<input name="correct" maxlength="300" required placeholder="صح أو خطأ أو نص أحد الخيارات"></label><div class="form-actions"><button class="primary">إضافة السؤال</button></div></form>${exam.status==='draft'?`<div class="form-actions">${button('نشر الامتحان وإشعار الطلبة','publish-exam','','primary')}</div>`:''}`:'')+
     (exam.status==='cancelled'?`<p class="subtle">أُلغي هذا الامتحان، ولا يظهر للطلبة.${exam.cancellation_reason?' السبب: '+esc(exam.cancellation_reason):''}</p>`:
@@ -747,6 +797,7 @@ document.addEventListener('click',async event=>{
     else if(a==='student-contact'){contactPage=0;await loadStudentContact();}
     else if(a==='contact-prev'||a==='contact-next'){contactPage+=a==='contact-next'?1:-1;await loadStudentContact();}
     else if(a==='contact-student')await openStudentContact(target.dataset.id,target.dataset.contextKind||null,target.dataset.contextId||null);
+    else if(a==='profile-exams'&&String(currentStudent?.id)===target.dataset.student)await showStudentExams(currentStudent);
     else if(a==='student')await showStudent(target.dataset.id);
     else if(a.startsWith('new-'))await newForm(a.slice(4));
     else if(a==='exam')await showExam(target.dataset.id);
@@ -1028,6 +1079,7 @@ document.addEventListener('submit',async event=>{
   try{
     if(form.id==='contact-search'){contactQuery=String(body.q||'').trim();contactPage=0;await loadStudentContact();}
     else if(form.id==='student-search-form'){studentSearch={q:String(body.q||''),status:['all','active','archived'].includes(body.status)?body.status:'all'};page=0;await loadStudentSearch();}
+    else if(form.matches('.profile-window'))await saveProfileWindow(form,body);
     else if(form.id==='student-late-form'){
       const ids=[...form.querySelectorAll('input[name="lesson"]:checked')].map(i=>Number(i.value));
       if(!ids.length)throw Error('حدّد درسًا واحدًا على الأقل.');
