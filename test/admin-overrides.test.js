@@ -322,3 +322,56 @@ test('open now queues a single start button on save, before the scheduler runs',
   assert.equal((await read()).length,1);
   assert.equal((await studies.startOrResumeAttempt(f.exam.id,st.id,{reviewMode:true})).student_id,st.id);
 });
+
+test('teacher fees: admin-only, actual sessions, idempotent marks, confirmed reversal and audit',async()=>{
+  const f=await fixture(),t=await db.addTeacher('أستاذ أجور'),other=await db.addTeacher('أستاذ بديل');
+  const g=await studies.createMubahathaGroup(f.subject.id,f.ss,{title:'مجموعة الأجور'});
+  const s=await studies.openSession(g.id,t.id,'مباحثة',1);
+  const wrong=await studies.openSession(g.id,other.id,'مباحثة أخرى',1);
+  const slot=(await db.pool.query(`INSERT INTO schedule_slots(group_id,subject_id,stage_season_id,teacher_id,day_of_week,hour)
+    VALUES($1,$2,$3,$4,1,18) RETURNING id`,[g.id,f.subject.id,f.ss,t.id])).rows[0];
+  await db.pool.query(`INSERT INTO slot_decisions(slot_id,scheduled_date,decision,session_id)
+    VALUES($1,CURRENT_DATE,'confirmed',$2),($1,CURRENT_DATE-1,'postponed',NULL),($1,CURRENT_DATE-2,NULL,NULL),
+    ($1,CURRENT_DATE-3,'confirmed',NULL)`,[slot.id,s.id]);
+  const base='/teachers/'+t.id,route=base+'/discussion-fees',mark={sessionId:s.id,paid:true};
+  const read=async()=>(await request(base+'/performance',null,'GET')).data;
+  assert.equal((await request(route,mark,'POST',false)).status,401);
+  const initial=await read();assert.equal(initial.sessions.length,4);assert.equal(initial.fees.paid,0);assert.equal(initial.fees.unpaid,1);
+  assert.equal((await request(route,{...mark,sessionId:wrong.id})).status,404);
+  const saved=await request(route,mark);assert.equal(saved.status,200,JSON.stringify(saved.data));
+  assert.equal(saved.data.changed,1);assert.equal(saved.data.fees.paid,1);
+  assert.equal((await request(route,mark)).data.changed,0);
+  const feeId=(await read()).sessions.find(r=>r.session_id===s.id).fee_id;
+  const remove={...mark,paid:false,feeId};
+  assert.equal((await request(route,remove)).status,400);
+  assert.equal((await read()).fees.paid,1);
+  const undo=await request(route,{...remove,confirmed:true});
+  assert.equal(undo.data.changed,1);assert.equal((await read()).fees.unpaid,1);
+  assert.equal((await request(route,mark)).data.changed,1);
+  assert.equal((await request(route,{...remove,confirmed:true})).status,409);
+  const log=await db.pool.query("SELECT * FROM admin_audit_log WHERE entity_type='teacher' AND entity_id=$1 ORDER BY id",[t.id]);
+  assert.deepEqual(log.rows.map(r=>r.action),['mark_discussion_fees','unmark_discussion_fee','mark_discussion_fees']);
+  assert.ok(log.rows.every(r=>Number(r.actor_id)===42&&r.after_data.session_ids[0]===s.id));
+  await db.pool.query('UPDATE schedule_slots SET teacher_id=$1 WHERE id=$2',[other.id,slot.id]);
+  assert.equal((await read()).fees.paid,1);
+});
+test('bulk fees span older sessions, reject stale lists and preserve paid marks and other teachers',async()=>{
+  const f=await fixture(),t=await db.addTeacher('أستاذ السجل الكامل'),other=await db.addTeacher('أستاذ آخر للأجور');
+  const g=await studies.createMubahathaGroup(f.subject.id,f.ss,{title:'الأولى'});
+  await db.pool.query(`INSERT INTO mubahatha_sessions(group_id,teacher_id,held_on,opened_at,closes_at)
+    SELECT $1,$2,CURRENT_DATE-i,now()-i*interval '1 day',now()-i*interval '1 day'+interval '1 hour'
+    FROM generate_series(-1,63) i`,[g.id,t.id]);
+  await studies.openSession(g.id,other.id,'أستاذ آخر',1);
+  const sessions=await db.getTeacherSessionLog(t.id),summary=db.discussionFeeSummary(sessions);
+  assert.equal(summary.unpaid,64);assert.equal(sessions.length,65);
+  await assert.rejects(db.setDiscussionFees(t.id,{sessionId:sessions[0].session_id,paid:true},42),{code:'NOT_FOUND'});
+  const oldest=sessions.at(-1).session_id;
+  const first=await db.setDiscussionFees(t.id,{sessionId:oldest,paid:true},42);
+  await assert.rejects(db.setDiscussionFees(t.id,{paid:true,pendingKey:summary.pendingKey},42),{code:'CONFLICT'});
+  const all=await db.setDiscussionFees(t.id,{paid:true,pendingKey:first.fees.pendingKey},43);
+  assert.equal(all.changed,63);assert.equal(all.fees.paid,64);assert.equal(all.fees.unpaid,0);
+  assert.equal(all.sessions.at(-1).fee_id,first.sessions.at(-1).fee_id);
+  assert.equal(db.discussionFeeSummary(await db.getTeacherSessionLog(other.id)).unpaid,1);
+  await studies.initStudiesSchema();
+  assert.equal(db.discussionFeeSummary(await db.getTeacherSessionLog(t.id)).paid,64);
+});
