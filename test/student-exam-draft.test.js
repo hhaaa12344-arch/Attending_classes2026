@@ -134,3 +134,16 @@ test('after the sweep a previous button shows the saved answer count and Baghdad
   assert.ok(result);assert.match(result.text,/انتهت مهلة الامتحان/);assert.match(result.text,/الإجابات المحفوظة: 1 من 2/);
   assert.ok(result.text.includes(saved.submitted_at.toLocaleString('ar-IQ',{timeZone:'Asia/Baghdad',hour12:false})));
 });
+test('the immediate profile button opens the first question only for the selected student',async()=>{
+  const f=await fixture();
+  await db.pool.query("UPDATE exams SET closes_at=now()-interval '1 minute' WHERE id=$1",[f.exam.id]);
+  await require('../adminOverrides').createAdminOverrides(db.pool).reopenExam(f.exam.id,
+    {subjectId:f.exam.subject_id,minutes:60,opensAt:null},42,f.other.id);
+  const [notice]=(await db.pool.query("SELECT payload FROM notification_outbox WHERE chat_id=$1 AND dedupe_key LIKE 'exam-window-start:%'",[f.other.telegram_id])).rows;
+  const action=notice.payload[1].reply_markup.inline_keyboard[0][0].callback_data;
+  await click(f.other,action);
+  assert.ok(sent.some(x=>x.text?.includes('سؤال أول للمراجعة')));
+  assert.ok(buttons().some(b=>b.callback_data?.startsWith('stex_ans:')));
+  await click(f.st,action);
+  assert.ok(sent.some(x=>x.text?.includes('مغلق')));
+});
