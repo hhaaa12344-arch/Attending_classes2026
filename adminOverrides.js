@@ -1,5 +1,6 @@
 'use strict';
 const {positiveInt,pageOptions,appError}=require('./integrity');
+const {queueWindowNotice}=require('./examNotifications');
 
 function parseWindowTime(value) {
     if(typeof value!=='string'||!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d{1,3})?)?(?:Z|[+-]\d{2}:\d{2})$/.test(value))
@@ -223,13 +224,18 @@ function createAdminOverrides(pool) {
     return transaction(async c=>{
       const exam=await parent(c,'exam',id,true);
       let start=dates?.start,end=dates?.end;
+      let immediate=false;
       if(profile){
         if(exam.stage_type==='lessons_only')throw appError('هذه المرحلة مخصصة للدروس فقط.');
         if(!Number.isInteger(body.minutes)||body.minutes<1||body.minutes>43200)
           throw appError('أدخل مدة صحيحة بين دقيقة واحدة و30 يومًا.');
         const now=(await c.query('SELECT clock_timestamp() AS ts')).rows[0].ts;
         start=body.opensAt===null?now:parseWindowTime(body.opensAt);
-        if(start<now)throw appError('اختر وقتًا قادمًا أو اختر الفتح الآن.');
+        // The profile picker submits minute precision. Count the full duration from confirmation.
+        if(Math.floor(+start/60000)<Math.floor(+now/60000))
+          throw appError('اختر وقتًا قادمًا أو اترك البداية فارغة للفتح الآن.');
+        immediate=start<=now;
+        if(immediate)start=now;
         end=new Date(start.getTime()+body.minutes*60000);
       }
       if(exam.subject_id!==subjectId)throw appError('الامتحان لا ينتمي للمادة المختارة.');
@@ -254,12 +260,13 @@ function createAdminOverrides(pool) {
         VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT(exam_id,student_id) DO UPDATE
         SET opens_at=EXCLUDED.opens_at,closes_at=EXCLUDED.closes_at,note=EXCLUDED.note,created_by=EXCLUDED.created_by,updated_at=now()
         RETURNING *`,[id,studentId,start,end,note,positiveInt(actor)])).rows[0];
-      // إعلان فوري للطالب بموعد فتح الامتحان له؛ زر الدخول يصله عند بدء النافذة من إشعارات الامتحان.
-      // النافذة التي تبدأ الآن لا تحتاج إعلانًا مسبقًا لأن إشعار «فُتح لك الامتحان» يصل بزره مباشرة.
+      // Queue the button atomically for immediate profile windows. Future slots get a schedule notice only.
       let announced=0;
-      if(profile?body.opensAt!==null:start>new Date()){
+      if(profile||start>new Date()){
         const student=(await c.query('SELECT telegram_id FROM students WHERE id=$1 AND is_active=true AND telegram_id IS NOT NULL',[studentId])).rows[0];
-        if(student){
+        if(student&&immediate){
+          announced=await queueWindowNotice(c,exam,result,student.telegram_id,'start');
+        }else if(student){
           const fmt=d=>d.toLocaleString('ar-IQ',{timeZone:'Asia/Baghdad',hour12:false});
           const text=`📝 أُعيد فتح الامتحان «${exam.title||'الشهري '+exam.exam_number}» في مادة «${exam.subject_name}» لك بقرار من الإدارة.\nسيُفتح لك يوم ${fmt(start)} (بغداد)، وينتهي ${fmt(end)} (بغداد).\nعند بدء الموعد سيصلك زر أداء الامتحان.`;
           announced=(await c.query(`INSERT INTO notification_outbox(dedupe_key,chat_id,payload,expires_at)
