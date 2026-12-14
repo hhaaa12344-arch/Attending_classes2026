@@ -1,6 +1,20 @@
 'use strict';
 // All exam deadlines are stored as UTC in TIMESTAMP WITHOUT TIME ZONE columns.
 // The PostgreSQL session is pinned to UTC in db.js; do not use the host clock timezone.
+const examLabel=e=>`«${e.title||'الشهري '+e.exam_number}» في مادة «${e.subject_name}»`;
+const examButton=e=>({reply_markup:{inline_keyboard:[[{text:'📝 أداء الامتحان الآن',callback_data:`stex_start:${e.id}`}]]}});
+// Use the same window version on save and during scheduler retries.
+async function queueWindowNotice(client,e,w,chatId,phase){
+  const version=new Date(w.updated_at).getTime();
+  const closes=new Date(w.closes_at).toLocaleString('ar-IQ',{timeZone:'Asia/Baghdad',hour12:false});
+  const label=examLabel(e);
+  const text=phase==='start'?`🟢 فُتح لك الامتحان ${label} بفرصة إضافية.\nالإغلاق: ${closes} بتوقيت بغداد.\nاضغط الزر للدخول.`:
+    `⏰ بقي أقل من ساعة على إغلاق فرصتك الإضافية للامتحان ${label}.\nالإغلاق: ${closes} بتوقيت بغداد.`;
+  const r=await client.query(`INSERT INTO notification_outbox(dedupe_key,chat_id,payload,expires_at)
+    VALUES($1,$2,$3::jsonb,$4) ON CONFLICT(dedupe_key) DO NOTHING`,[
+    `exam-window-${phase}:${e.id}:${w.student_id}:${version}`,chatId,JSON.stringify([text,examButton(e)]),w.closes_at]);
+  return r.rowCount;
+}
 function createExamNotifications(pool){
   async function tick(){
     const exams=(await pool.query(`SELECT e.id,e.title,e.exam_number,e.opens_at,e.closes_at,
@@ -14,8 +28,7 @@ function createExamNotifications(pool){
       ORDER BY e.id LIMIT 150`)).rows;
     let total=0;
     for(const e of exams){
-      const label=`«${e.title||'الشهري '+e.exam_number}» في مادة «${e.subject_name}»`;
-      const extra={reply_markup:{inline_keyboard:[[{text:'📝 أداء الامتحان الآن',callback_data:`stex_start:${e.id}`}]]}};
+      const label=examLabel(e),extra=examButton(e);
       const normalEnd=new Date(e.closes_at).toLocaleString('ar-IQ',{timeZone:'Asia/Baghdad',hour12:false});
       for(const phase of ['start','reminder']){
         const text=phase==='start'?`🟢 بدأ الآن الامتحان ${label}.\nيمكنك الدخول بواسطة الزر.\nموعد الإغلاق: ${normalEnd} بتوقيت بغداد.`:
@@ -48,21 +61,13 @@ function createExamNotifications(pool){
               WHERE a.exam_id=w.exam_id AND a.student_id=w.student_id AND a.submitted_at IS NOT NULL)
           ORDER BY w.student_id LIMIT 2000`,[e.id,e.stage_season_id])).rows;
       for(const w of windows){
-        const version=new Date(w.updated_at).getTime();
-        const closes=new Date(w.closes_at).toLocaleString('ar-IQ',{timeZone:'Asia/Baghdad',hour12:false});
-        for(const phase of ['start','reminder']){
-          if(phase==='reminder'&&new Date(w.closes_at).getTime()-Date.now()>3600000)continue;
-          const text=phase==='start'?`🟢 فُتح لك الامتحان ${label} بفرصة إضافية.\nالإغلاق: ${closes} بتوقيت بغداد.\nاضغط الزر للدخول.`:
-            `⏰ بقي أقل من ساعة على إغلاق فرصتك الإضافية للامتحان ${label}.\nالإغلاق: ${closes} بتوقيت بغداد.`;
-          const r=await pool.query(`INSERT INTO notification_outbox(dedupe_key,chat_id,payload,expires_at)
-            VALUES($1,$2,$3::jsonb,$4) ON CONFLICT(dedupe_key) DO NOTHING`,[
-            `exam-window-${phase}:${e.id}:${w.student_id}:${version}`,w.telegram_id,JSON.stringify([text,extra]),w.closes_at]);
-          total+=r.rowCount;
-        }
+        total+=await queueWindowNotice(pool,e,w,w.telegram_id,'start');
+        if(new Date(w.closes_at).getTime()-Date.now()<=3600000)
+          total+=await queueWindowNotice(pool,e,w,w.telegram_id,'reminder');
       }
     }
     return total;
   }
   return {tick};
 }
-module.exports={createExamNotifications};
+module.exports={createExamNotifications,queueWindowNotice};
