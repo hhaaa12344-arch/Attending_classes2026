@@ -534,3 +534,46 @@ test('profile exam action from search groups subjects, protects submitted work a
     assert.equal(el('.profile-window'),null);
   }finally{dom.window.close();}
 });
+
+test('performance: numbered discussions, live fee totals, confirmed undo, bulk and failed request',async()=>{
+  const {w,dom,click,until}=await setup();
+  try{
+    const original=w.fetch,el=s=>w.document.querySelector(s),all=s=>[...w.document.querySelectorAll(s)];
+    const rows=[true,false,true,null].map((held,i)=>({session_id:held?i+1:null,subject_name:'الفقه <img src=x>',
+      scheduled_date:'2026-12-12',group_title:'الأولى',held,fee_id:null,full_attendees:held?2:null}));
+    let fail=false,confirmations=0;
+    const posts=[];
+    w.fetch=async(url,opt)=>{
+      if(!url.startsWith('/api/admin/teachers/1/'))return original(url,opt);
+      const unpaid=()=>rows.filter(s=>s.held&&!s.fee_id).length;
+      let changed=0;
+      if(url.endsWith('/discussion-fees')){
+        const body=JSON.parse(opt.body);posts.push(body);
+        if(fail)return {ok:false,json:async()=>({error:'تعذّر الحفظ'})};
+        for(const r of rows.filter(r=>body.pendingKey?r.held&&!r.fee_id:r.session_id===body.sessionId)){
+          r.fee_id=body.paid?r.session_id+10:null;changed++;
+        }
+      }
+      return {ok:true,json:async()=>({changed,sessions:rows.map(r=>({...r})),fees:{unpaid:unpaid(),paid:2-unpaid(),pendingKey:'pending'+unpaid()},
+        reportStats:{graded_by_teacher:6,ungraded:1},examStats:{published:1,total:2}})};
+    };
+    const open=async()=>{click('[data-action="teacher-performance"]');await until(()=>el('#teacher-fees'));};
+    const box='[data-session="1"]',bulk='[data-action="discussion-fees-all"]';
+    const counts=()=>all('.fee-summary strong').map(x=>x.textContent).join('/');
+    await until(()=>el('.stage-card'));click('[data-action="teachers"]');
+    await until(()=>el('[data-action="teacher-performance"]'));await open();
+    assert.deepEqual(all('#teacher-fees tbody td:first-child').map(x=>x.textContent),['1','2','3','4']);
+    assert.equal(el('#teacher-fees img'),null);assert.equal(all('#teacher-fees input').length,2);
+    assert.equal(counts(),'0/2');assert.ok(el(bulk).textContent.includes('(2)'));
+    click(box);await until(()=>counts()==='1/1');assert.ok(el(box).checked);
+    w.confirm=()=>{confirmations++;return false;};click(box);await new Promise(r=>setTimeout(r,5));
+    assert.equal(confirmations,1);assert.ok(el(box).checked);assert.equal(posts.length,1);
+    w.confirm=()=>true;click(box);await until(()=>counts()==='0/2');
+    assert.deepEqual(posts[1],{sessionId:1,paid:false,confirmed:true,feeId:11});
+    click(bulk);await until(()=>counts()==='2/0');
+    assert.deepEqual(posts[2],{paid:true,pendingKey:'pending2'});
+    assert.ok(el(bulk).disabled);assert.ok(el('#dialog-notice').textContent.includes('2 مباحثة'));
+    fail=true;click(box);await until(()=>el('#dialog-notice').textContent.includes('تعذّر الحفظ'));
+    assert.ok(el(box).checked);assert.equal(counts(),'2/0');
+  }finally{dom.window.close();}
+});
