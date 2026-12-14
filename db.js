@@ -2637,30 +2637,91 @@ const listSeasons = () =>
     .then((r) => r.rows);
 
 // ---------- أداء الأستاذ ----------
-// سجل مباحثاته: كل موعد أسبوعي مرَّ عليه تاريخ محدَّد، وهل عُقدت الجلسة أم أُجِّلت.
-const getTeacherSessionLog = (teacherId, limit = 60) =>
-  pool
-    .query(
-      `SELECT sub.name AS subject_name, g.title AS group_title, sd.scheduled_date,
-              CASE WHEN sd.decision='confirmed' THEN true
-                   WHEN sd.decision='postponed' THEN false
-                   ELSE NULL END AS held,
-              ms.is_closed,
-              CASE WHEN sd.decision='confirmed' AND sd.session_id IS NOT NULL THEN (
-                SELECT COUNT(*)::int FROM mubahatha_attendance a1
-                JOIN mubahatha_attendance a2 ON a2.session_id=a1.session_id AND a2.student_id=a1.student_id AND a2.phase='end'
-                WHERE a1.session_id=sd.session_id AND a1.phase='start') END AS full_attendees
-       FROM schedule_slots s
-       JOIN slot_decisions sd ON sd.slot_id=s.id
-       JOIN mubahatha_groups g ON g.id=s.group_id
-       JOIN subjects sub ON sub.id=s.subject_id
-       LEFT JOIN mubahatha_sessions ms ON ms.id=sd.session_id
-       WHERE s.teacher_id=$1
-       ORDER BY sd.scheduled_date DESC
-       LIMIT $2`,
-      [teacherId, limit]
+// الجلسة الفعلية هي وحدة الأجر. يبقى الموعد بلا جلسة ظاهرًا في السجل فقط.
+// نسبة الجلسة لأستاذها عند الفتح تمنع نقل الأجور عند تغيير أستاذ الموعد الأسبوعي.
+const feeEligible = `ms.opened_at<=now() AND NOT EXISTS (
+  SELECT 1 FROM slot_decisions d WHERE d.session_id=ms.id AND d.decision='postponed')`;
+async function getTeacherSessionLog(teacherId,client=pool){
+  return (await client.query(`
+    WITH log AS (
+      SELECT ms.id AS session_id,ms.group_id,ms.held_on AS scheduled_date,ms.opened_at,
+        CASE WHEN ms.opened_at>now() THEN NULL ELSE (${feeEligible}) END AS held,
+        ms.is_closed,ms.id AS tie
+      FROM mubahatha_sessions ms WHERE ms.teacher_id=$1
+      UNION ALL
+      SELECT NULL,sl.group_id,d.scheduled_date,
+        (d.scheduled_date+make_time(sl.hour,sl.minute,0))-interval '3 hours',
+        CASE WHEN d.decision='postponed' THEN false ELSE NULL END,NULL,d.id
+      FROM slot_decisions d JOIN schedule_slots sl ON sl.id=d.slot_id
+      WHERE sl.teacher_id=$1 AND d.session_id IS NULL
     )
-    .then((r) => r.rows);
+    SELECT l.session_id,sub.name AS subject_name,g.title AS group_title,ss.stage_name_snapshot AS stage_name,
+      l.scheduled_date,to_char(l.opened_at+interval '3 hours','HH24:MI') AS local_time,
+      l.held,l.is_closed,f.id AS fee_id,f.paid_at,
+      CASE WHEN l.held THEN (
+        SELECT COUNT(*)::int FROM mubahatha_attendance a1
+        JOIN mubahatha_attendance a2 ON a2.session_id=a1.session_id AND a2.student_id=a1.student_id AND a2.phase='end'
+        WHERE a1.session_id=l.session_id AND a1.phase='start') END AS full_attendees
+    FROM log l JOIN mubahatha_groups g ON g.id=l.group_id
+    JOIN stage_seasons ss ON ss.id=g.stage_season_id JOIN subjects sub ON sub.id=g.subject_id
+    LEFT JOIN teacher_discussion_fees f ON f.session_id=l.session_id AND f.teacher_id=$1
+    ORDER BY l.scheduled_date DESC,(l.session_id IS NULL) DESC,l.opened_at DESC,l.tie DESC`,[teacherId])).rows;
+}
+function discussionFeeSummary(sessions){
+  const held=sessions.filter(s=>s.held),pending=held.filter(s=>!s.fee_id).map(s=>s.session_id).sort((a,b)=>a-b);
+  // Bind "all" to exactly the unpaid sessions shown, including older rows beyond the old 60-row limit.
+  const pendingKey=require('node:crypto').createHash('sha256').update(pending.join(',')).digest('hex');
+  return {paid:held.length-pending.length,unpaid:pending.length,pendingKey};
+}
+async function setDiscussionFees(teacherId,body,actor){
+  const {appError,positiveInt}=require('./integrity');
+  const {paid,sessionId,feeId,confirmed,pendingKey}=body;
+  const bulk=pendingKey!==undefined;
+  if(typeof paid!=='boolean'||(bulk?(!paid||sessionId!==undefined||typeof pendingKey!=='string'):
+    (!Number.isSafeInteger(sessionId)||sessionId<=0||sessionId>2147483647)))throw appError('طلب تأشير الأجور غير صالح.');
+  if(!paid&&(confirmed!==true||!Number.isSafeInteger(feeId)||feeId<=0))
+    throw appError('يجب تأكيد إلغاء تأشير الأجر.');
+  const stale=()=>appError('تغيّر سجل المباحثات. أعد فتح نافذة الأداء وراجع الأعداد.','CONFLICT',409);
+  const c=await pool.connect();
+  try{
+    await c.query('BEGIN');
+    // Serialize edits per teacher and lock eligible sessions against concurrent cancellation.
+    if(!(await c.query('SELECT id FROM teachers WHERE id=$1 FOR UPDATE',[teacherId])).rowCount)
+      throw appError('الأستاذ غير موجود.','NOT_FOUND',404);
+    const locked=await c.query(`SELECT ms.id FROM mubahatha_sessions ms WHERE ms.teacher_id=$1
+      AND ($2::int IS NULL OR ms.id=$2) AND ${feeEligible} ORDER BY ms.id FOR UPDATE OF ms`,[teacherId,bulk?null:sessionId]);
+    if(!bulk&&!locked.rowCount)throw appError('المباحثة غير متاحة لهذا الأستاذ.','NOT_FOUND',404);
+    const sessions=await getTeacherSessionLog(teacherId,c);
+    if(bulk&&discussionFeeSummary(sessions).pendingKey!==pendingKey)throw stale();
+    const eligible=new Set(locked.rows.map(r=>r.id));
+    const targets=sessions.filter(s=>s.held&&(bulk?!s.fee_id:s.session_id===sessionId));
+    if(targets.some(s=>!eligible.has(s.session_id))||(!bulk&&targets.length!==1))throw stale();
+    let changed;
+    if(paid){
+      changed=await c.query(`INSERT INTO teacher_discussion_fees(session_id,teacher_id,paid_by)
+        SELECT unnest($1::int[]),$2,$3 ON CONFLICT(session_id) DO NOTHING RETURNING session_id,id,paid_at`,
+        [targets.map(s=>s.session_id),teacherId,positiveInt(actor)]);
+    }else{
+      changed=await c.query(`DELETE FROM teacher_discussion_fees WHERE teacher_id=$1 AND session_id=$2 AND id=$3
+        RETURNING session_id,id,paid_at,paid_by`,[teacherId,sessionId,feeId]);
+      if(!changed.rowCount)throw stale();
+    }
+    if(changed.rowCount){
+      const ids=changed.rows.map(r=>r.session_id);
+      await c.query(`INSERT INTO admin_audit_log(actor_id,action,entity_type,entity_id,before_data,after_data)
+        VALUES($1,$2,'teacher',$3,$4::jsonb,$5::jsonb)`,[positiveInt(actor),paid?'mark_discussion_fees':'unmark_discussion_fee',
+        teacherId,JSON.stringify({paid:!paid,...(!paid?{previous:changed.rows[0]}:{})}),
+        JSON.stringify({paid,session_ids:ids,count:ids.length,bulk})]);
+      const marks=new Map(changed.rows.map(r=>[r.session_id,r]));
+      for(const s of targets){
+        const mark=marks.get(s.session_id);
+        if(mark){s.fee_id=paid?mark.id:null;s.paid_at=paid?mark.paid_at:null;}
+      }
+    }
+    await c.query('COMMIT');
+    return {changed:changed.rowCount,sessions,fees:discussionFeeSummary(sessions)};
+  }catch(e){await c.query('ROLLBACK');throw e;}finally{c.release();}
+}
 
 // تقاريره: كم دقَّق بنفسه، وكم بقي بلا درجة من تقارير مواده الحالية.
 const getTeacherReportStats = (teacherId) =>
@@ -3330,7 +3391,7 @@ module.exports = {
   getAbsenceWatchlist,
   getMissedLessonsBySubject,
   listSeasons,
-  getTeacherSessionLog,
+  getTeacherSessionLog,discussionFeeSummary,setDiscussionFees,
   getTeacherReportStats,
   getTeacherExamStats,
   markAdminAbsenceAlertsSent,
