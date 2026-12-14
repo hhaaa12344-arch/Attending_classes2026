@@ -368,7 +368,7 @@ async function showStudentExams(st){
         <p class="subtle">${esc(timing)} · الإجابات المحفوظة ${esc(r.answered)} من ${esc(r.total)}</p>`+
         (eligible?`<details><summary>${r.started?'إتاحة استكمال المحاولة':'فتح الامتحان لهذا الطالب'}</summary>
           <form class="profile-window" data-exam="${r.id}" data-student="${st.id}" data-subject="${r.subject_id}" data-label="${esc(r.subject_name+' · الشهري '+r.exam_number)}">
-          <div class="form-grid"><label>البداية بتوقيت بغداد (اتركها فارغة للفتح الآن)<input type="datetime-local" name="start"></label>
+          <div class="form-grid"><label>البداية بتوقيت بغداد (اتركها فارغة أو اختر الدقيقة الحالية للفتح الآن)<input type="datetime-local" name="start"></label>
           <label>مدة الإتاحة بالدقائق<input name="minutes" type="number" min="1" max="43200" required placeholder="مثلاً 60"></label></div>
           <label>ملاحظة اختيارية<input name="note" maxlength="500"></label>
           <div class="form-actions"><button class="primary">تأكيد الموعد</button></div></form></details>`:'')+'</article>';
@@ -385,7 +385,8 @@ async function saveProfileWindow(form,body){
   const minutes=Number(body.minutes),opensAt=body.start?body.start+':00+03:00':null;
   if(!Number.isInteger(minutes)||minutes<1||minutes>43200)throw Error('أدخل مدة من دقيقة إلى 30 يومًا.');
   if(opensAt&&!Number.isFinite(Date.parse(opensAt)))throw Error('أدخل وقتًا صحيحًا.');
-  const when=opensAt?stamp(opensAt)+' إلى '+stamp(new Date(Date.parse(opensAt)+minutes*60000)):'الآن';
+  const currentMinute=opensAt&&Math.floor(Date.parse(opensAt)/60000)===Math.floor(Date.now()/60000);
+  const when=!opensAt||currentMinute?'الآن من لحظة التأكيد':stamp(opensAt)+' إلى '+stamp(new Date(Date.parse(opensAt)+minutes*60000));
   if(!await confirmAction(`فتح ${label} للطالب ${st.full_name} (#${student}) فقط، ${when} لمدة ${minutes} دقيقة بتوقيت بغداد وإشعاره؟`))return;
   const saved=await api(`/students/${student}/exams/${exam}/window`,{subjectId:Number(subject),opensAt,minutes,note:body.note},'POST');
   form.remove();
