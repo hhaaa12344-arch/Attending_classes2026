@@ -196,6 +196,8 @@ test('audit failure rolls back correction, attendance and reopening completely',
   await assert.rejects(broken.correctSubject(f.lesson.id,{subjectId:f.target.id,expectedSubjectId:f.subject.id},42),/audit unavailable/);
   await assert.rejects(broken.lateAttendance(f.lesson.id,{subjectId:f.subject.id,studentIds:[f.students[0].id]},42),/audit unavailable/);
   await assert.rejects(broken.reopenExam(f.exam.id,futureWindow(f),42),/audit unavailable/);
+  await assert.rejects(broken.reopenExam(f.exam.id,{subjectId:f.subject.id,minutes:30,opensAt:null},42,f.students[0].id),/audit unavailable/);
+  assert.equal((await db.pool.query('SELECT 1 FROM notification_outbox WHERE chat_id=$1',[f.students[0].telegram_id])).rowCount,0);
   assert.equal((await db.getLessonById(f.lesson.id)).subject_id,f.subject.id);
   assert.equal((await db.pool.query('SELECT * FROM attendance WHERE lesson_id=$1',[f.lesson.id])).rowCount,0);
   assert.equal((await db.pool.query('SELECT * FROM exam_student_windows WHERE exam_id=$1',[f.exam.id])).rowCount,0);
@@ -277,9 +279,46 @@ test('a stale student profile cannot reopen a graded incomplete attempt or overw
   const other=f.students[1].id,otherRoute=`/students/${other}/exams/${f.exam.id}/window`;
   assert.equal((await request(otherRoute,body)).status,200);
   assert.equal((await ops.studentExams(other))[0].state,'scheduled');
+  const queue=await db.pool.query('SELECT payload FROM notification_outbox WHERE chat_id=$1',[f.students[1].telegram_id]);
+  assert.equal(queue.rowCount,1);
+  assert.match(queue.rows[0].payload[0],/سيُفتح لك يوم/);
+  assert.equal(queue.rows[0].payload[1].reply_markup,undefined);
   assert.equal((await request(otherRoute,{...body,opensAt:null})).status,409);
   assert.equal(await studies.isExamAvailable(f.exam.id,other),false);
   await db.pool.query("UPDATE stage_seasons SET is_active=false WHERE id=$1",[f.ss]);
   assert.deepEqual(await ops.studentExams(other),[]);
   assert.equal((await request(otherRoute,body)).status,409);
+});
+test('profile accepts the current Baghdad minute, gives the full duration and rejects a previous minute',async()=>{
+  const f=await examFixture(),st=f.students[0];
+  // Freeze only the time read by the profile at :45, avoiding a flaky minute boundary.
+  const now=new Date(Math.floor(Date.now()/60000)*60000-15000);
+  const clockOps=createAdminOverrides({connect:async()=>{
+    const c=await db.pool.connect();
+    return {release:()=>c.release(),query:(sql,args)=>sql==='SELECT clock_timestamp() AS ts'?
+      Promise.resolve({rows:[{ts:now}]}):c.query(sql,args)};
+  }});
+  const baghdadMinute=d=>new Date(d.getTime()+3*3600000).toISOString().slice(0,16)+':00+03:00';
+  const params={subjectId:f.subject.id,minutes:45,opensAt:baghdadMinute(now)};
+  await assert.rejects(clockOps.reopenExam(f.exam.id,{...params,opensAt:baghdadMinute(new Date(now-60000))},42,st.id),/وقتًا قادمًا/);
+  const w=await clockOps.reopenExam(f.exam.id,params,42,st.id);
+  assert.equal(+w.opens_at,+now);
+  assert.equal(w.closes_at-w.opens_at,45*60000);
+  assert.equal(await studies.isExamAvailable(f.exam.id,st.id),true);
+  const notices=(await db.pool.query('SELECT payload FROM notification_outbox WHERE chat_id=$1',[st.telegram_id])).rows;
+  assert.equal(notices.length,1);
+  assert.equal(notices[0].payload[1].reply_markup.inline_keyboard[0][0].callback_data,'stex_start:'+f.exam.id);
+});
+test('open now queues a single start button on save, before the scheduler runs',async()=>{
+  const f=await examFixture(),st=f.students[0];
+  const w=await ops.reopenExam(f.exam.id,{subjectId:f.subject.id,minutes:90,opensAt:null},42,st.id);
+  const read=async()=>(await db.pool.query('SELECT chat_id,payload,expires_at FROM notification_outbox WHERE dedupe_key LIKE $1',['exam-window-start:'+f.exam.id+':%'])).rows;
+  const rows=await read();
+  assert.equal(rows.length,1);
+  assert.equal(String(rows[0].chat_id),String(st.telegram_id));
+  assert.equal(+rows[0].expires_at,+w.closes_at);
+  assert.equal(rows[0].payload[1].reply_markup.inline_keyboard[0][0].callback_data,'stex_start:'+f.exam.id);
+  await require('../examNotifications').createExamNotifications(db.pool).tick();
+  assert.equal((await read()).length,1);
+  assert.equal((await studies.startOrResumeAttempt(f.exam.id,st.id,{reviewMode:true})).student_id,st.id);
 });
