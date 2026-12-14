@@ -287,3 +287,24 @@ dialog>header h2{margin:0;font-size:1.05rem}
 .profile-exam summary{color:var(--accent-dark);cursor:pointer;font-weight:700;padding:.5rem 0}
 .profile-window{display:grid;gap:.8rem;margin-top:.6rem}
 .profile-window input{min-width:0;width:100%}
+
+/* Teacher performance */
+#teacher-fees{margin-bottom:1.25rem}
+.fee-summary{display:flex;gap:.65rem;flex-wrap:wrap;align-items:stretch}
+.fee-summary>div{flex:1;min-width:120px;padding:.65rem .85rem;background:var(--accent-soft);color:var(--accent-dark);border-radius:var(--radius);font-weight:600}
+.fee-summary>div+div{background:var(--warn-soft);color:var(--warn)}
+.fee-summary strong{font-size:1.25rem;margin-inline-end:.35rem}
+.fee-summary button:disabled{cursor:default}
+#teacher-fees .table-wrap{max-height:46vh}
+#teacher-fees th{position:sticky;top:0;z-index:1}
+#teacher-fees td,#teacher-fees th{vertical-align:middle;padding:.45rem .55rem}
+#teacher-fees td:first-child{min-width:2rem;text-align:center;color:var(--muted);font-variant-numeric:tabular-nums}
+#teacher-fees td:nth-child(3){white-space:nowrap}
+#teacher-fees .fee-check{display:flex;align-items:center;gap:.4rem;min-height:42px;cursor:pointer;margin:0;white-space:nowrap;font-size:.84rem;color:var(--warn)}
+#teacher-fees input[type=checkbox]{appearance:auto;accent-color:var(--accent);width:21px;height:21px;min-height:0;cursor:pointer;padding:0;margin:0}
+#teacher-fees input:checked+span{color:var(--accent-dark);font-weight:700}
+@media(max-width:620px){
+  .fee-summary button{width:100%}
+  .fee-summary>div{padding:.5rem;min-width:100px;font-size:.83rem}
+  #teacher-fees td:nth-child(4){min-width:118px}
+}
