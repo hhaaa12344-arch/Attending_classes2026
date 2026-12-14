@@ -24,6 +24,7 @@ let lessonCleanupPreview=null;
 let adminSelection=null;
 let participationDraft=null;
 actionLabels.update_subject='تعديل اسم المادة';
+Object.assign(actionLabels,{mark_discussion_fees:'تأشير صرف أجور المباحثات',unmark_discussion_fee:'إلغاء تأشير أجر مباحثة'});
 Object.assign(actionLabels,{correct_lesson_subject:'تصحيح مادة الدرس',late_lesson_attendance:'حضور إداري متأخر',remove_lesson_attendance:'حذف حضور طالب من درس',reopen_student_exam:'فتح امتحان لطالب واحد'});
 Object.assign(actionLabels,{contact_student_admin:'رسالة إدارية لطالب',contact_student_teacher:'رسالة أستاذ لطالب'});
 Object.assign(actionLabels,{one_time_preliminary_22_group_1_to_2:'نقل 13 طالبًا من المجموعة 1 إلى 2'});
@@ -305,13 +306,52 @@ async function loadWatchlist(){view='watchlist';currentStage=null;setNav('watchl
   setContent(head('التنبيهات والإنذارات','الطلبة النشطون الذين بلغ غيابهم المتتالي 3 أيام فأكثر، مرتّبون من الأكثر غيابًا.')+
     table(['الطالب','المرحلة','يوزر تيليجرام','أيام الغياب المتتالي','الدروس الفائتة لكل مادة'],rows.map(r=>[esc(r.full_name),esc(r.stage_name),r.telegram_username?'@'+esc(r.telegram_username):'<span class="subtle">لا يوجد يوزر</span>',`<span class="tag ${r.absence_streak>=10?'danger':'warn'}">${esc(r.absence_streak)} يوم</span>`,r.missed_subjects.length?r.missed_subjects.map(m=>`<div>${esc(m.subject_name)}: ${esc(m.missed)}/${esc(m.total_lessons)}</div>`).join(''):'<span class="subtle">لا يوجد دروس مسجَّلة</span>'])));
 }
+function feePanel({sessions,fees}){
+  const marks=sessions.map((s,i)=>{
+    const status=s.held===true?'<span class="tag ok">عُقدت</span>':s.held===false?
+      '<span class="tag warn">أُجّلت</span>':'<span class="subtle">لم تُعقد</span>';
+    const control=s.held? `<label class="fee-check" title="${s.paid_at?'أُشّرت في '+esc(stamp(s.paid_at)):'تأشير صرف الأجر'}">
+      <input type="checkbox" data-action="discussion-fee" data-session="${s.session_id}" data-mark="${s.fee_id||''}"
+       aria-label="صرف أجر المباحثة ${i+1} · ${esc(s.subject_name)} · ${esc(date(s.scheduled_date))}" ${s.fee_id?'checked':''}>
+      <span>${s.fee_id?'صُرف':'لم يُحتسب'}</span></label>`:'<span class="subtle">—</span>';
+    return [i+1,control,esc(date(s.scheduled_date))+(s.local_time?`<div class="subtle"><bdi>${esc(s.local_time)}</bdi></div>`:''),esc(s.subject_name)+(s.stage_name?`<div class="subtle">${esc(s.stage_name)}</div>`:''),
+      esc(s.group_title||'—'),status,s.full_attendees==null?'—':esc(s.full_attendees)];
+  });
+  return `<h3>أجور المباحثات</h3><div class="fee-summary" aria-live="polite">
+      <div><strong>${fees.paid}</strong> صُرفت أجورها</div>
+      <div><strong>${fees.unpaid}</strong> لم تُحتسب</div>
+      ${button('☑ تأشير الكل ('+fees.unpaid+')','discussion-fees-all',fees.unpaid?'':'disabled','primary')}
+    </div>
+    <p class="subtle">يشمل التأشير المباحثات المنعقدة لهذا الأستاذ في جميع المواسم. تُسجَّل حالة الصرف فقط.</p>
+    ${marks.length?table(['ت','الأجر','التاريخ','المادة والمرحلة','المجموعة','الحالة','حضور كامل'],marks):empty('لا توجد مباحثات لهذا الأستاذ')}`;
+}
 async function showTeacherPerformance(id){
   const t=teachers.find(x=>String(x.id)===String(id));if(!t)return;
   const n=++dialogSequence;const perf=await api('/teachers/'+id+'/performance');if(n!==dialogSequence)return;
   dialog('أداء '+t.full_name,
-    `<div class="summary"><div><b>${perf.reportStats.graded_by_teacher}</b>تقرير دقّقه بنفسه</div><div><b>${perf.reportStats.ungraded}</b>تقرير بلا درجة</div><div><b>${perf.examStats.published}</b>امتحان أنجزه من ${perf.examStats.total}</div></div>`+
-    `<section class="detail-section"><h3>سجل المباحثات (آخر ${perf.sessions.length})</h3>`+
-    table(['المادة','المجموعة','التاريخ','هل عُقدت','حضروا كاملًا'],perf.sessions.map(s=>[esc(s.subject_name),esc(s.group_title),date(s.scheduled_date),s.held==null?'<span class="subtle">بلا قرار</span>':s.held?'<span class="tag ok">عُقدت</span>':'<span class="tag warn">أُجِّلت</span>',s.full_attendees==null?'<span class="subtle">—</span>':esc(s.full_attendees)]))+'</section>');
+    `<section id="teacher-fees">${feePanel(perf)}</section>`+
+    `<div class="summary"><div><b>${perf.reportStats.graded_by_teacher}</b>تقرير دقّقه بنفسه</div><div><b>${perf.reportStats.ungraded}</b>تقرير بلا درجة</div><div><b>${perf.examStats.published}</b>امتحان أنجزه من ${perf.examStats.total}</div></div>`);
+  const panel=$('#teacher-fees');if(!panel)return;
+  $('#detail').scrollTop=0;
+  panel.saveFee=async target=>{
+    const bulk=target.dataset.action==='discussion-fees-all',paid=bulk||!target.dataset.mark;
+    const sessionId=Number(target.dataset.session);
+    const row=perf.sessions.find(s=>s.session_id===sessionId);
+    if(bulk&&!perf.fees.unpaid)return;
+    if(!paid&&!await confirmAction(`إلغاء تأشير صرف أجر مباحثة ${row.subject_name}، ${row.group_title||''} بتاريخ ${date(row.scheduled_date)} ${row.local_time||''} للأستاذ ${t.full_name}؟ ستعود إلى غير المحتسب.`))return;
+    if(n!==dialogSequence||!panel.isConnected||!$('#detail').open)return;
+    const body=bulk?{paid:true,pendingKey:perf.fees.pendingKey}:
+      {sessionId,paid,...(!paid?{confirmed:true,feeId:row.fee_id}:{})};
+    busy=true;
+    const result=await api('/teachers/'+id+'/discussion-fees',body,'POST');
+    if(n!==dialogSequence||!panel.isConnected||!$('#detail').open)return;
+    const wrap=panel.querySelector('.table-wrap'),top=wrap.scrollTop,left=wrap.scrollLeft;
+    Object.assign(perf,result);panel.innerHTML=feePanel(perf);
+    const updated=panel.querySelector('.table-wrap');
+    if(updated){updated.scrollTop=top;updated.scrollLeft=left;}
+    if(!bulk)panel.querySelector(`[data-session="${sessionId}"]`)?.focus({preventScroll:true});
+    notify(bulk?`تم تأشير صرف أجور ${result.changed} مباحثة.`:paid?'تم تأشير صرف الأجر.':'أُلغي تأشير صرف الأجر.');
+  };
 }
 async function loadScheduleMatrix(){view='schedule-matrix';currentStage=null;setNav('schedule-matrix');$('#breadcrumb').textContent='المعهد / جداول المباحثات';const n=++sequence;
   if(!stages.length)stages=await api('/stages');if(n!==sequence)return;
@@ -763,6 +803,7 @@ async function openOneTimeLessonCleanup(keep=null){
 }
 document.addEventListener('click',async event=>{
   const target=event.target.closest('[data-action]');if(!target)return;const a=target.dataset.action;
+  if(a==='discussion-fee')event.preventDefault(); // Keep the saved state until the server confirms.
   if(confirmationPending)abandonConfirm();
   if(a==='close-dialog'){dismissedWhileBusy=busy;closeDetail();return;}
   if(busy){notify('جارٍ إكمال العملية. ستعود الأزرار تلقائيًا عند اكتمال الطلب أو انتهاء مهلة الاتصال.');return;}
@@ -877,7 +918,7 @@ document.addEventListener('click',async event=>{
       busy=true;const season=$('#export-season').value;const blob=await api(`/attendance.md?seasonId=${season}&kind=${target.dataset.kind}`,undefined,'GET','blob');
       const url=URL.createObjectURL(blob);const link=document.createElement('a');link.href=url;link.download=`attendance-${season}-${target.dataset.kind}.md`;link.click();setTimeout(()=>URL.revokeObjectURL(url),10000);notify('تم تجهيز ملف MD.');
     }else if(a==='audit'){
-      view='audit';setNav('audit');$('#breadcrumb').textContent='المعهد / سجل التعديلات';const id=++sequence;const rows=await api('/audit');if(id===sequence)setContent(head('سجل التعديلات','آخر 25 عملية مسجلة')+table(['التاريخ','المسؤول','العملية','السجل','التفاصيل'],rows.map(r=>[stamp(r.created_at),esc(r.actor_id),esc(actionLabels[r.action]||r.action),`${esc(entityLabels[r.entity_type]||r.entity_type)} #${r.entity_id}`,r.action==='change_participation_mode'?('المادة: '+esc(r.after_data?.subject_name||r.after_data?.subject_id)+' · الموسم #'+esc(r.after_data?.stage_season_id)+' · من '+modeTag(r.before_data?.mode)+' إلى '+modeTag(r.after_data?.mode)):r.action==='correct_lesson_subject'?`${esc(r.before_data?.subject_name)} ← ${esc(r.after_data?.subject_name)}`:r.action==='late_lesson_attendance'?`${esc(r.after_data?.subject_name)} · الطلبة: ${esc(r.after_data?.student_ids?.join('، '))} · ${esc(r.after_data?.note||'')}`:r.action==='reopen_student_exam'?`الطالب #${esc(r.after_data?.student_id)} · ${stamp(r.after_data?.opens_at)} ← ${stamp(r.after_data?.closes_at)} · ${esc(r.after_data?.note||'')}`:r.action==='toggle_stage_registration_visibility'?(r.after_data?.registration_visible?'أصبحت ظاهرة للطلبة الجدد':'حُجبت عن الطلبة الجدد فقط'):'—'])));
+      view='audit';setNav('audit');$('#breadcrumb').textContent='المعهد / سجل التعديلات';const id=++sequence;const rows=await api('/audit');if(id===sequence)setContent(head('سجل التعديلات','آخر 25 عملية مسجلة')+table(['التاريخ','المسؤول','العملية','السجل','التفاصيل'],rows.map(r=>[stamp(r.created_at),esc(r.actor_id),esc(actionLabels[r.action]||r.action),`${esc(entityLabels[r.entity_type]||r.entity_type)} #${r.entity_id}`,r.action==='change_participation_mode'?('المادة: '+esc(r.after_data?.subject_name||r.after_data?.subject_id)+' · الموسم #'+esc(r.after_data?.stage_season_id)+' · من '+modeTag(r.before_data?.mode)+' إلى '+modeTag(r.after_data?.mode)):r.action==='correct_lesson_subject'?`${esc(r.before_data?.subject_name)} ← ${esc(r.after_data?.subject_name)}`:r.action==='late_lesson_attendance'?`${esc(r.after_data?.subject_name)} · الطلبة: ${esc(r.after_data?.student_ids?.join('، '))} · ${esc(r.after_data?.note||'')}`:['mark_discussion_fees','unmark_discussion_fee'].includes(r.action)?'عدد المباحثات: '+esc(r.after_data.count)+' · الأرقام: '+esc(r.after_data.session_ids.join('، ')):r.action==='reopen_student_exam'?`الطالب #${esc(r.after_data?.student_id)} · ${stamp(r.after_data?.opens_at)} ← ${stamp(r.after_data?.closes_at)} · ${esc(r.after_data?.note||'')}`:r.action==='toggle_stage_registration_visibility'?(r.after_data?.registration_visible?'أصبحت ظاهرة للطلبة الجدد':'حُجبت عن الطلبة الجدد فقط'):'—'])));
     }else if(a==='notifications'){
       view='notifications';setNav('notifications');$('#breadcrumb').textContent='المعهد / حالة الإشعارات';const id=++sequence;const rows=await api('/notifications');if(id===sequence)setContent(head('حالة الإشعارات','الإشعارات المجدولة المحفوظة؛ المحاولات المؤقتة يعاد إرسالها تلقائيًا.')+table(['الحالة','العدد'],rows.map(r=>[esc(labels[r.status]||r.status),esc(r.count)])));
      }else if(a==='matrix-add'){
@@ -1001,6 +1042,7 @@ document.addEventListener('click',async event=>{
       busy=true;const done=await api('/schedule-batch-import',{},'POST');closeDetail();await renderScheduleMatrix();notify(`أُدخل ${done.appointments} موعدًا، وأضيف ${done.addedAssignments} إسناد أستاذ. اختفى زر الإدخال لمرة واحدة.`);
     }
     else if(a==='watchlist')await loadWatchlist();
+    else if(a==='discussion-fee'||a==='discussion-fees-all')await target.closest('#teacher-fees').saveFee(target);
     else if(a==='teacher-performance')await showTeacherPerformance(target.dataset.id);
     else if(a==='matrix-day'){matrixDay=Number(target.dataset.day);await renderScheduleMatrix();}
     else if(a==='add-teacher'){dialog('إضافة أستاذ','<form id="create-teacher"><div class="form-grid"><label>الاسم الرباعي<input name="fullName" maxlength="200" required></label><label>الهاتف (اختياري)<input name="phone" maxlength="30"></label></div><div class="form-actions"><button class="primary">حفظ</button></div></form>');}
