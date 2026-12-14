@@ -318,6 +318,16 @@ async function initStudiesSchema() {
     );
     ALTER TABLE slot_decisions ADD COLUMN IF NOT EXISTS reason TEXT;
 
+    CREATE TABLE IF NOT EXISTS teacher_discussion_fees (
+      id SERIAL PRIMARY KEY,
+      session_id INTEGER NOT NULL UNIQUE REFERENCES mubahatha_sessions(id) ON DELETE CASCADE,
+      teacher_id INTEGER NOT NULL REFERENCES teachers(id) ON DELETE RESTRICT,
+      paid_by BIGINT NOT NULL,
+      paid_at TIMESTAMPTZ NOT NULL DEFAULT now()
+    );
+    CREATE INDEX IF NOT EXISTS idx_discussion_teacher ON mubahatha_sessions(teacher_id,held_on);
+    CREATE INDEX IF NOT EXISTS idx_decision_session ON slot_decisions(session_id) WHERE session_id IS NOT NULL;
+
     CREATE INDEX IF NOT EXISTS idx_slots_group ON schedule_slots(group_id);
     CREATE INDEX IF NOT EXISTS idx_slots_season ON schedule_slots(stage_season_id);
     CREATE INDEX IF NOT EXISTS idx_slot_dec_slot ON slot_decisions(slot_id, scheduled_date);
