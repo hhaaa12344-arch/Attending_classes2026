@@ -469,3 +469,31 @@ test('bot: a student menu is replaced send-first, so the chat never stays withou
   const after=(await db.pool.query("SELECT message_id FROM student_ui_messages WHERE student_id=$1 AND message_kind='menu'",[student.id])).rows.map(r=>Number(r.message_id));
   assert.equal(after.length,1);assert.notEqual(after[0],before[0]);
 });
+
+test('report evaluation opens one report, clears it from pending and shows it in archive',async()=>{
+  const stage=await db.addStage('مرحلة تدفق تقييم التقرير'),ss=(await db.listStageSeasons(stage.id))[0].id;
+  const subject=await db.addSubject(stage.id,'مادة تقييم التقرير','report_review');
+  const st=await db.createStudent(1999901,'طالب اختبار تقييم تقرير',stage.id);
+  await db.confirmOfficialStudent(st.id);
+  await studies.setParticipationMode(st.id,subject.id,ss,'report');
+  const [first,last]=(await db.pool.query(
+    "INSERT INTO student_reports(student_id,subject_id,stage_season_id,file_kind,note,submitted_at) VALUES($1,$2,$3,'text','نص التقرير الأول','2026-10-01'),($1,$2,$3,'text','نص التقرير الأخير','2026-12-23') RETURNING id",
+    [st.id,subject.id,ss])).rows;
+  const item=id=>`sr_item:${id}:${st.id}:${subject.id}:${ss}`;
+  const buttons=()=>messages.flatMap(m=>m.reply_markup?.inline_keyboard?.flat()||[]);
+  await send(42,'',`sr_stu:${st.id}:${subject.id}:${ss}:0:0`);
+  assert.deepEqual(buttons().filter(b=>b.callback_data?.startsWith('sr_item:')).map(b=>b.callback_data),[item(last.id),item(first.id)]);
+  assert.ok(!messages.some(m=>m.text?.includes('نص التقرير الأخير')));
+  await send(42,'',item(last.id));
+  assert.ok(messages.some(m=>m.text?.includes('نص التقرير الأخير')));
+  assert.ok(!messages.some(m=>m.text?.includes('نص التقرير الأول')));
+  const rating=`sr_rate:${last.id}:${st.id}:${subject.id}:${ss}:good`;
+  assert.ok(buttons().some(b=>b.callback_data===rating));
+  await send(42,'',rating);
+  assert.ok(messages.some(m=>m.text?.includes('بانتظار التقييم: 1')));
+  assert.ok(buttons().some(b=>b.callback_data===item(first.id)));
+  assert.ok(!buttons().some(b=>b.text?.startsWith('📄 عرض التقرير')&&b.callback_data===item(last.id)));
+  await send(42,'',`sr_done:${st.id}:${subject.id}:${ss}:0:0`);
+  assert.ok(buttons().some(b=>b.callback_data===item(last.id)&&b.text.includes('تم تقييمه')));
+  assert.ok(!buttons().some(b=>b.callback_data===item(first.id)));
+});
