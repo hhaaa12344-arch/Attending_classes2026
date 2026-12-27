@@ -1,4 +1,5 @@
 'use strict';
+const {reportsEndedSql}=require('./reportSeasonPolicy');
 // تذكير أسبوعي بالتقارير: آخر يوم من أيام الإرسال (الجمعة) ثم اليوم التالي (السبت).
 // يصل فقط لمن اختار «تقرير» في مادة ولم يرسل تقرير الأسبوع فيها، ومرة واحدة في اليوم لكل طالب.
 const DEFAULT_FRIDAY_HOUR = Number(process.env.REPORT_REMINDER_LAST_DAY_HOUR ?? 12);
@@ -41,6 +42,7 @@ function createWeeklyReportReminders(pool, { sendDays, tz, dayNames, lateDays = 
        WHERE st.is_active=true AND st.telegram_id IS NOT NULL
          AND ($4::int IS NULL OR st.id=$4)
          AND participation_enabled(pm.subject_id,pm.stage_season_id)
+         AND NOT ${reportsEndedSql('pm.subject_id','pm.stage_season_id','((SELECT at FROM t) AT TIME ZONE $1)::date')}
          AND NOT EXISTS(SELECT 1 FROM stage_calendar_blocks b WHERE b.stage_season_id=a.stage_season_id
            AND b.kind='discussion_end' AND (((SELECT at FROM t) AT TIME ZONE $1)::date)>=b.start_date)
          AND NOT EXISTS(SELECT 1 FROM student_leaves sl WHERE sl.student_id=st.id AND sl.status='approved'

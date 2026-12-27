@@ -1,6 +1,7 @@
 // studies.js — نظام المباحثات والامتحانات: المباحثات والتقارير والامتحانات والدرجات.
 // وحدة مستقلة تشارك مجمع الاتصالات نفسه مع db.js (لا استيراد دائري: هذه تستورد db، وdb لا تستوردها).
 const { pool } = require('./db');
+const { reportsEndedSql, REPORTS_ENDED_MESSAGE } = require('./reportSeasonPolicy');
 const {examWindowSql,enrollmentSql}=require('./examAccess');
 const { appError, positiveInt, pageOptions, validScore } = require('./integrity');
 const {assertExamDayFree}=require('./examDayPolicy');
@@ -1537,6 +1538,8 @@ const listStudentSubjects = (studentId, {includeDisabled=false}={}) =>
               ss.id AS stage_season_id,
               COALESCE(ss.stage_name_snapshot, sg.name) AS stage_name,
               pm.mode, pm.switched_at, participation_enabled(sub.id,ss.id) AS participation_enabled,
+              ${reportsEndedSql('sub.id','ss.id',"(now() AT TIME ZONE $3)::date")} AS reports_ended,
+              EXISTS(SELECT 1 FROM report_week_grants rg WHERE rg.student_id=$1 AND rg.subject_id=sub.id AND rg.stage_season_id=ss.id AND rg.used_at IS NULL AND rg.cancelled_at IS NULL) AS report_grant_open,
               g.id AS group_id, CASE WHEN ss.discussion_grouping THEN g.title ELSE 'المرحلة كاملة' END AS group_title,
               CASE WHEN ss.discussion_grouping THEN g.group_number END AS group_number, ss.discussion_grouping, g.invite_link,
               (SELECT COUNT(*) FROM student_reports r
@@ -1553,7 +1556,7 @@ const listStudentSubjects = (studentId, {includeDisabled=false}={}) =>
        LEFT JOIN mubahatha_groups g ON g.id=m.group_id
        WHERE e.student_id=$1 AND e.status='active' AND ($2::boolean OR participation_enabled(sub.id,ss.id))
        ORDER BY sub.name`,
-      [studentId,includeDisabled]
+      [studentId,includeDisabled,SCHEDULE_TZ]
     )
     .then((r) => r.rows);
 
@@ -1564,11 +1567,8 @@ const listUngradedReports = (subjectId, stageSeasonId) =>
       `SELECT r.*, st.full_name
        FROM student_reports r
        JOIN students st ON st.id=r.student_id
-       LEFT JOIN final_grades fg
-              ON fg.student_id=r.student_id AND fg.subject_id=r.subject_id
-             AND fg.stage_season_id=r.stage_season_id
        WHERE r.subject_id=$1 AND r.stage_season_id=$2
-         AND (fg.report_score IS NULL)
+         AND r.score IS NULL
        ORDER BY st.full_name, r.submitted_at`,
       [subjectId, stageSeasonId]
     )
@@ -1770,6 +1770,8 @@ const submitReport = async (studentId, subjectId, stageSeasonId, { fileId, kind,
       `SELECT id,week_start FROM report_week_grants WHERE student_id=$1 AND subject_id=$2 AND stage_season_id=$3
          AND used_at IS NULL AND cancelled_at IS NULL ORDER BY week_start LIMIT 1 FOR UPDATE`,
       [studentId, subjectId, stageSeasonId])).rows[0];
+    if (!grant && (await c.query(`SELECT ${reportsEndedSql('$1','$2',"(now() AT TIME ZONE $3)::date")} AS ended`, [subjectId,stageSeasonId,SCHEDULE_TZ])).rows[0].ended)
+      throw appError(REPORTS_ENDED_MESSAGE,'REPORTS_ENDED',409);
     const row = (await c.query(
       `INSERT INTO student_reports(student_id, subject_id, stage_season_id, telegram_file_id, file_kind, note,
                                    group_id, group_title_snapshot, source_message_id, counted_week)
@@ -1812,17 +1814,17 @@ const listReportStudentsForGrading = (subjectId, stageSeasonId, { groupId = null
        LEFT JOIN mubahatha_groups g ON g.id=gm.group_id
        LEFT JOIN student_reports r
               ON r.student_id=st.id AND r.subject_id=pm.subject_id AND r.stage_season_id=pm.stage_season_id
-             AND ($3::int IS NULL OR discussion_group_root(r.group_id)=$3)
        LEFT JOIN final_grades fg
               ON fg.student_id=st.id AND fg.subject_id=pm.subject_id AND fg.stage_season_id=pm.stage_season_id
        WHERE pm.subject_id=$1 AND pm.stage_season_id=$2
          AND (pm.mode='report' OR r.id IS NOT NULL)
-         AND ($3::int IS NULL OR gm.group_id=$3 OR discussion_group_root(r.group_id)=$3)
+         AND ($3::int IS NULL OR discussion_group_root(gm.group_id)=$3 OR EXISTS (
+           SELECT 1 FROM student_reports hist WHERE hist.student_id=st.id AND hist.subject_id=pm.subject_id
+             AND hist.stage_season_id=pm.stage_season_id AND discussion_group_root(hist.group_id)=$3))
          AND (NOT $6::boolean OR EXISTS (
            SELECT 1 FROM student_reports pending
            WHERE pending.student_id=st.id AND pending.subject_id=pm.subject_id
              AND pending.stage_season_id=pm.stage_season_id AND pending.score IS NULL
-             AND ($3::int IS NULL OR discussion_group_root(pending.group_id)=$3)
          ))
        GROUP BY st.id, st.full_name, pm.mode, pm.switched_at, fg.report_score, g.id
        ORDER BY (COUNT(r.id) FILTER (WHERE r.score IS NULL)>0) DESC,
@@ -1831,15 +1833,21 @@ const listReportStudentsForGrading = (subjectId, stageSeasonId, { groupId = null
     )
     .then((r) => r.rows);
 
-const listStudentReports = (studentId, subjectId, stageSeasonId, { page = 0, size = 10, groupId = null } = {}) =>
+const listStudentReports = (studentId, subjectId, stageSeasonId, { page = 0, size = 10, groupId = null, status = 'all', newestFirst = false } = {}) =>
   pool
     .query(
       `SELECT *,COUNT(*) OVER() AS total_count FROM student_reports
        WHERE student_id=$1 AND subject_id=$2 AND stage_season_id=$3
-         AND ($4::int IS NULL OR discussion_group_root(group_id)=$4) ORDER BY submitted_at,id LIMIT $5 OFFSET $6`,
-      [studentId, subjectId, stageSeasonId, groupId, pageOptions(page,size).size, pageOptions(page,size).offset]
+         AND ($4::int IS NULL OR discussion_group_root(group_id)=$4)
+         AND ($7='all' OR ($7='pending' AND score IS NULL) OR ($7='graded' AND score IS NOT NULL))
+       ORDER BY submitted_at ${newestFirst ? 'DESC' : 'ASC'},id ${newestFirst ? 'DESC' : 'ASC'} LIMIT $5 OFFSET $6`,
+      [studentId, subjectId, stageSeasonId, groupId, pageOptions(page,size).size, pageOptions(page,size).offset, status]
     )
     .then((r) => r.rows);
+
+const getStudentReportItem = (reportId,studentId,subjectId,stageSeasonId) =>
+  pool.query('SELECT * FROM student_reports WHERE id=$1 AND student_id=$2 AND subject_id=$3 AND stage_season_id=$4',
+    [reportId,studentId,subjectId,stageSeasonId]).then(r=>r.rows[0]);
 
 // الإرسال مسموح أيام الأربعاء والخميس والجمعة فقط (بتوقيت المعهد)، وتقرير واحد لكل مادة في الأسبوع.
 // أي تقرير آخر لا يُقبل أصلًا فلا يُحتسب ولا يشغل الأستاذ. الأيام (ISO: الاثنين=1 ... الأحد=7) قابلة للضبط من REPORT_SEND_DAYS.
@@ -1855,6 +1863,7 @@ async function getReportSubmissionBlock(studentId, subjectId, stageSeasonId, { a
   const r = (await pool.query(
     `WITH t AS (SELECT COALESCE($5::timestamptz, now()) AS at)
      SELECT EXTRACT(ISODOW FROM (t.at AT TIME ZONE $1))::int AS dow,
+            ${reportsEndedSql('$3','$4','(t.at AT TIME ZONE $1)::date')} AS ended,
             EXISTS(SELECT 1 FROM report_week_grants g WHERE g.student_id=$2 AND g.subject_id=$3
                    AND g.stage_season_id=$4 AND g.used_at IS NULL AND g.cancelled_at IS NULL) AS has_grant,
             EXISTS(SELECT 1 FROM student_reports r
@@ -1868,6 +1877,7 @@ async function getReportSubmissionBlock(studentId, subjectId, stageSeasonId, { a
   )).rows[0];
   // استثناء إداري مفتوح: يُقبل التقرير في أي يوم ويُحتسب للأسبوع الممنوح (ينظر submitReport).
   if (r.has_grant) return null;
+  if (r.ended) return { code: 'REPORTS_ENDED', message: REPORTS_ENDED_MESSAGE };
   if (!REPORT_ACCEPT_DAYS.includes(r.dow))
     return { code: 'WRONG_DAY', message: `إرسال التقارير متاح أيام ${reportSendDaysLabel()}${REPORT_LATE_DAYS.length ? '، ويُقبل التقرير المتأخر يوم ' + REPORT_LATE_DAYS.map((d) => REPORT_DAY_NAMES[d]).join(' والـ') : ''} فقط. أرسل تقريرك في أحد هذه الأيام.` };
   if (r.sent_this_week)
@@ -2699,6 +2709,7 @@ module.exports = {
   submitReport,
   listReportStudentsForGrading,
   listStudentReports,
+  getStudentReportItem,
   setReportScore,
   setReportItemRating,
   getReportSubmissionBlock,
