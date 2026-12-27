@@ -1338,7 +1338,12 @@ async function saveStudentReport(student, state, data) {
   }
   const assignment = await studies.assignStudentToGroup(student.id, state.subjectId, state.ssId);
   if (!assignment.group) return { error: assignment.message + ' ثم أعد إرسال التقرير.', keepState: true };
-  return { report: await studies.submitReport(student.id, state.subjectId, state.ssId, data), replaced: false };
+  try {
+    return { report: await studies.submitReport(student.id, state.subjectId, state.ssId, data), replaced: false };
+  } catch (err) {
+    if (err.code === 'REPORTS_ENDED') return {error:err.message};
+    throw err;
+  }
 }
 const reportSavedText = (saved, subjectName, sent) =>
   (saved.replaced ? `✅ استُبدل تقريرك في مادة «${subjectName}» بالتقرير الجديد.` : `✅ استُلم تقرير مادة «${subjectName}».`) +
@@ -5000,41 +5005,10 @@ bot.action(/fin_subj:(\d+):(\d+)/, async (ctx) => {
 });
 
 // يعرض طالبًا واحدًا مع سجله السابق ليقيّمه الأستاذ، ثم ينتقل للذي يليه.
-async function showNextReportStudent(ctx, subjectId, ssId) {
-  const pending = await studies.listReportStudentsForGrading(subjectId, ssId,{onlyUngraded:true,size:1});
-  const next = pending.find((p) => p.report_score === null);
-  if (!next) {
-    return ctx.reply('✅ اكتمل تقييم جميع طلبة التقارير في هذه المادة.', teacherMainMenu());
-  }
-  const reports = await studies.listStudentReports(next.student_id, subjectId, ssId);
-  const lines = reports.length
-    ? reports
-        .map((r, i) => `${i + 1}) ${new Date(r.submitted_at).toISOString().slice(0, 10)}`)
-        .join('\n')
-    : 'لم يُسلّم أي تقرير.';
-  await ctx.reply(
-    `👤 ${next.full_name}\n` +
-      `النمط: ${next.mode === 'report' ? 'تقارير' : 'محوَّل إلى مباحثات'}\n` +
-      `عدد التقارير المُسلَّمة: ${Number(next.report_count)}\n${lines}\n\n` +
-      `أرسل الدرجة من ${studies.GRADE_WEIGHTS.participationTotal}:`
-  );
-  // نُرسل ملفات تقاريره ليطّلع عليها قبل التقييم
-  for (const r of reports.slice(0, 5)) {
-    if (!r.telegram_file_id) continue;
-    try {
-      await ctx.replyWithDocument(r.telegram_file_id);
-    } catch (err) {
-      console.warn('تعذر إرسال ملف تقرير:', err.description || err.message);
-    }
-  }
-  userState.set(ctx.from.id, {
-    action: 'teacher_report_score',
-    subjectId,
-    ssId,
-    studentId: next.student_id,
-    studentName: next.full_name,
-  });
-  return undefined;
+async function showNextReportStudent(ctx,subjectId,ssId) {
+  const [next]=await studies.listReportStudentsForGrading(subjectId,ssId,{onlyUngraded:true,size:1});
+  if(!next)return ctx.reply('✅ اكتمل تقييم جميع تقارير هذه المادة.',teacherMainMenu());
+  return renderStudentReportQueue(ctx,next.student_id,subjectId,ssId);
 }
 
 bot.action(/fin_grade:(\d+):(\d+)/, async (ctx) => {
@@ -5652,7 +5626,8 @@ bot.action(/pm_subj:(\d+):(\d+)/, async (ctx) => {
   } else if (row.mode === 'report') {
     // التحويل متاح دائمًا من التقارير إلى المباحثات
     rows.push([callbackButton('🔁 التحويل إلى المباحثات', `pm_switch:${subjectId}:${ssId}`)]);
-    rows.push([callbackButton('📄 إرسال تقرير', `rep_send:${subjectId}:${ssId}`)]);
+    if (!row.reports_ended || row.report_grant_open)
+      rows.push([callbackButton('📄 إرسال تقرير', `rep_send:${subjectId}:${ssId}`)]);
   } else if (!row.group_id) {
     rows.push([callbackButton('👥 الدخول إلى المباحثة', `pm_join:${subjectId}:${ssId}`)]);
   } else {
@@ -5663,7 +5638,7 @@ bot.action(/pm_subj:(\d+):(\d+)/, async (ctx) => {
     row.mode === 'report'
       ? '\n\nملاحظة: التحويل إلى المباحثات لا يحاسبك على الجلسات التي سبقت تحويلك، وتبقى درجة تقاريرك محسوبة لك.'
       : '';
-  return replyStudentScreen(ctx, student, withStudentName(student, `📘 ${row.subject_name}\nنمطك الحالي: ${modeLabel(row)}${note}`), Markup.inlineKeyboard(rows));
+  return replyStudentScreen(ctx, student, withStudentName(student, `📘 ${row.subject_name}\nنمطك الحالي: ${modeLabel(row)}${note}${row.reports_ended ? '\n\n✅ انتهى نشر دروس المادة وانتهت التقارير.' + (row.report_grant_open ? ' لديك استثناء إداري مفتوح.' : '') : ''}`), Markup.inlineKeyboard(rows));
 });
 
 bot.action(/pm_set:(\d+):(\d+):(mubahatha|report)/, async (ctx) => {
@@ -5940,7 +5915,7 @@ bot.hears('📄 إرسال تقرير', async (ctx) => {
     Markup.inlineKeyboard(
       reportSubjects.map((s) => [
         callbackButton(
-          limitButtonText(`${s.subject_name} (${Number(s.report_count)} مُسلَّم)`, 50),
+          limitButtonText(`${s.reports_ended && !s.report_grant_open ? '✅ انتهت التقارير — ' : ''}${s.subject_name} (${Number(s.report_count)} مُسلَّم)`, 60),
           `rep_send:${s.subject_id}:${s.stage_season_id}`
         ),
       ])
@@ -5973,6 +5948,10 @@ bot.action(/rep_send:(\d+):(\d+)/, async (ctx) => {
           Markup.inlineKeyboard([[callbackButton('🔁 استبدال تقريري', `rep_replace:${subjectId}:${ssId}`)]])
         );
       }
+    }
+    if (blocked.code === 'REPORTS_ENDED') {
+      await ctx.answerCbQuery();
+      return ctx.reply(`📘 ${row.subject_name}\n${blocked.message}`);
     }
     return ctx.answerCbQuery(blocked.message, { show_alert: true });
   }
@@ -6400,93 +6379,102 @@ bot.action(/^sr_page:(\d+):(\d+):(\d+):(\d+)$/,async ctx=>{
   return ctx.reply(`طلبة التقارير: ${total} | الصفحة ${page+1}`,Markup.inlineKeyboard(rows));
 });
 
-bot.action(/^sr_stu:(\d+):(\d+):(\d+)(?::(\d+):(\d+))?$/, async (ctx) => {
-  const [, studentId, subjectId, ssId] = ctx.match.map(Number);
-  const groupId=Number(ctx.match[4]||0),page=Number(ctx.match[5]||0);
-  if (!(await teacherOwnsSubject(ctx, subjectId, ssId))) return ctx.answerCbQuery('غير مصرح.');
-  await ctx.answerCbQuery();
-
+// قائمة واحدة حديثة: لا نرسل كل الملفات عند فتح الطالب.
+const reportDate = r => new Date(r.submitted_at).toLocaleDateString('en-GB',{timeZone:ATTENDANCE_TIME_ZONE});
+const reportRatingLabel = r => studies.REPORT_RATINGS[r.rating]?.label || `تقييم سابق: ${Number(r.score)}`;
+const reportQueueButton = (studentId,subjectId,ssId,groupId=0,page=0,archive=false) =>
+  `${archive?'sr_done':'sr_stu'}:${studentId}:${subjectId}:${ssId}:${groupId}:${page}`;
+async function renderStudentReportQueue(ctx,studentId,subjectId,ssId,{groupId=0,page=0,archive=false,edit=false}={}) {
   const student = await db.getStudentById(studentId);
-  const reports = await studies.listStudentReports(studentId, subjectId, ssId,{groupId:groupId||null,page});
-  if (reports.length === 0) {
-    return ctx.reply(`👤 ${student ? student.full_name : ''}\nلم يُسلّم أي تقرير بعد.`);
-  }
-  await ctx.reply(
-    `👤 ${student ? student.full_name : ''}\nعدد التقارير: ${Number(reports[0].total_count)} | الصفحة ${page+1}\nسأرسل تقارير هذه الصفحة لمراجعتها:`
-  );
-  // تُرسل تقاريره ليطّلع عليها قبل وضع الدرجة
-  for (const r of reports) {
-    const stamp = new Date(r.submitted_at).toISOString().slice(0, 10);
-    try {
-      if (r.file_kind === 'document' && r.telegram_file_id) {
-        await ctx.replyWithDocument(r.telegram_file_id, { caption: `📄 ${stamp}` });
-      } else if (r.file_kind === 'photo' && r.telegram_file_id) {
-        await ctx.replyWithPhoto(r.telegram_file_id, { caption: `📄 ${stamp}` });
-      } else {
-        await ctx.reply(`📄 ${stamp}\n\n${r.note || ''}`);
-      }
-    } catch (err) {
-      console.warn('تعذر عرض تقرير:', err.description || err.message);
-    }
-  }
-  const summary = await studies.getReportGradingSummary(studentId, subjectId, ssId);
-  const rows = reports
-    .map((r) => [
-      callbackButton(
-        `${r.score === null ? '📝' : '✅'} تقييم هذا التقرير — ${new Date(r.submitted_at)
-          .toISOString()
-          .slice(0, 10)}${r.score === null ? '' : r.rating ? ` (${studies.REPORT_RATINGS[r.rating].label})` : ` (${Number(r.score)}/${studies.GRADE_WEIGHTS.participationTotal})`}`,
-        `sr_item:${r.id}:${studentId}:${subjectId}:${ssId}`
-      ),
-    ]);
-  rows.push([callbackButton('💬 الرد على أحدث تقرير',isAdmin(ctx)?`contact:select:admin:${studentId}:0`:`contact:select:teacher:${studentId}:${subjectId}:${reports[0].id}`)]);
+  const summary = await studies.getReportGradingSummary(studentId,subjectId,ssId);
+  const graded=Number(summary.graded),total=Number(summary.total),pending=total-graded;
+  const count=archive?graded:pending;
+  page=Math.max(0,Math.min(page,Math.ceil(count/10)-1));
+  // الأستاذ مخول للمادة كلها؛ لا نخفي تقرير الطالب إذا تغيرت مجموعته أو كان سجله قديمًا.
+  const reports=await studies.listStudentReports(studentId,subjectId,ssId,{page,status:archive?'graded':'pending',newestFirst:true});
+  const rows=reports.map(r=>[callbackButton(limitButtonText(`${archive?'✅ تم تقييمه':'📄 عرض التقرير'} — ${reportDate(r)}${archive?' ('+reportRatingLabel(r)+')':''}`),
+    `sr_item:${r.id}:${studentId}:${subjectId}:${ssId}`)]);
   const nav=[];
-  if(page>0)nav.push(callbackButton('تقارير سابقة',`sr_stu:${studentId}:${subjectId}:${ssId}:${groupId}:${page-1}`));
-  if((page+1)*10<Number(reports[0].total_count))nav.push(callbackButton('تقارير تالية',`sr_stu:${studentId}:${subjectId}:${ssId}:${groupId}:${page+1}`));
+  if(page>0)nav.push(callbackButton('السابق',reportQueueButton(studentId,subjectId,ssId,groupId,page-1,archive)));
+  if((page+1)*10<count)nav.push(callbackButton('التالي',reportQueueButton(studentId,subjectId,ssId,groupId,page+1,archive)));
   if(nav.length)rows.push(nav);
-  if(Number(summary.total)>0&&Number(summary.graded)===Number(summary.total))rows.push([
-    callbackButton('✅ اعتماد درجة التقارير حسب المعيار',
-      `sr_apply:${studentId}:${subjectId}:${ssId}`),
-  ]);
-  rows.push([
-    callbackButton('✍️ تحديد درجة التقارير يدويًا', `sr_manual:${studentId}:${subjectId}:${ssId}`),
-  ]);
-  return ctx.reply(
-    `تقييم تقارير «${student ? student.full_name : ''}»:\n` +
-      `التقارير المُقيَّمة: ${Number(summary.graded)} من ${Number(summary.total)}` +
-      ` | جيد ${Number(summary.good)} · مقبول ${Number(summary.acceptable)} · ضعيف ${Number(summary.weak)}\n\n` +
-      'اضغط «تقييم هذا التقرير» لاختيار مستواه: جيد أو مقبول أو ضعيف، أو تعديل مستواه السابق.\n' +
-      `بعد تقييم التقارير كلها يظهر زر «اعتماد درجة التقارير». الجيد وزنه كامل والمقبول نصف والضعيف صفر، وتُحسب الدرجة من ${studies.GRADE_WEIGHTS.participationTotal} نسبةً إلى أكثر الطلبة انتظامًا في الأسابيع.\n` +
-      'للاستثناءات يمكنك تحديد درجة التقارير يدويًا.',
-    Markup.inlineKeyboard(rows)
-  );
-});
-
-bot.action(/sr_item:(\d+):(\d+):(\d+):(\d+)/, async (ctx) => {
-  const [, reportId, studentId, subjectId, ssId] = ctx.match.map(Number);
-  if (!(await teacherOwnsSubject(ctx, subjectId, ssId))) return ctx.answerCbQuery('غير مصرح.');
-  if(!await access.reportMatches(reportId,studentId,subjectId,ssId))return ctx.answerCbQuery('التقرير لا يطابق الطالب أو المادة أو الموسم.');
+  rows.push([callbackButton(archive?`📝 بانتظار التقييم (${pending})`:`✅ التقارير المُقيّمة (${graded})`,
+    reportQueueButton(studentId,subjectId,ssId,groupId,0,!archive))]);
+  if(total){
+    const [latest]=await studies.listStudentReports(studentId,subjectId,ssId,{size:1,newestFirst:true});
+    if(latest)rows.push([callbackButton('💬 الرد على أحدث تقرير',isAdmin(ctx)?`contact:select:admin:${studentId}:0`:`contact:select:teacher:${studentId}:${subjectId}:${latest.id}`)]);
+  }
+  if(total>0&&graded===total)rows.push([callbackButton('✅ اعتماد درجة التقارير حسب المعيار',`sr_apply:${studentId}:${subjectId}:${ssId}`)]);
+  rows.push([callbackButton('✍️ تحديد درجة التقارير يدويًا',`sr_manual:${studentId}:${subjectId}:${ssId}`)]);
+  if(!pending)rows.push([callbackButton('➡️ الطالب التالي بانتظار التقييم',`fin_grade:${subjectId}:${ssId}`)]);
+  rows.push([callbackButton('↩️ طلبة المادة',`sr_page:${subjectId}:${ssId}:${groupId}:0`)]);
+  const text=`تقارير «${student?.full_name||''}»\n`+
+    `الإجمالي: ${total} | بانتظار التقييم: ${pending} | تم تقييمها: ${graded}\n`+
+    `جيد ${Number(summary.good)} · مقبول ${Number(summary.acceptable)} · ضعيف ${Number(summary.weak)}\n\n`+
+    (archive?'✅ التقارير المُقيّمة': '📝 التقارير بانتظار التقييم')+
+    (reports.length?' — الأحدث أولًا':archive?' — لا توجد تقارير مُقيّمة.':total?' — اكتمل تقييم جميع التقارير.':' — لم يُسلّم أي تقرير بعد.');
+  const extra=Markup.inlineKeyboard(rows);
+  if(edit)try{return await ctx.editMessageText(text,extra);}catch(err){if(String(err.description||err.message).includes('message is not modified'))return;}
+  return ctx.reply(text,extra);
+}
+bot.action(/^(sr_stu|sr_done):(\d+):(\d+):(\d+)(?::(\d+):(\d+))?$/,async ctx=>{
+  const [studentId,subjectId,ssId,groupId,page]=ctx.match.slice(2).map(Number);
+  if(!await teacherOwnsSubject(ctx,subjectId,ssId))return ctx.answerCbQuery('غير مصرح.');
   await ctx.answerCbQuery();
-  return ctx.reply('اختر مستوى هذا التقرير:', Markup.inlineKeyboard([[
-    callbackButton('✅ جيد', `sr_rate:${reportId}:${studentId}:${subjectId}:${ssId}:good`),
-    callbackButton('🟡 مقبول', `sr_rate:${reportId}:${studentId}:${subjectId}:${ssId}:acceptable`),
-    callbackButton('🔴 ضعيف', `sr_rate:${reportId}:${studentId}:${subjectId}:${ssId}:weak`),
-  ]]));
+  return renderStudentReportQueue(ctx,studentId,subjectId,ssId,{groupId:groupId||0,page:page||0,archive:ctx.match[1]==='sr_done',edit:true});
 });
-
-bot.action(/^sr_rate:(\d+):(\d+):(\d+):(\d+):(good|acceptable|weak)$/, async (ctx) => {
-  const [, reportId, studentId, subjectId, ssId] = ctx.match.slice(0, 5).map(Number);
-  const rating = ctx.match[5];
-  if (!(await teacherOwnsSubject(ctx, subjectId, ssId))) return ctx.answerCbQuery('غير مصرح.');
+bot.action(/^sr_item:(\d+):(\d+):(\d+):(\d+)$/,async ctx=>{
+  const [,reportId,studentId,subjectId,ssId]=ctx.match.map(Number);
+  if(!await teacherOwnsSubject(ctx,subjectId,ssId))return ctx.answerCbQuery('غير مصرح.');
+  const r=await studies.getStudentReportItem(reportId,studentId,subjectId,ssId);
+  if(!r)return ctx.answerCbQuery('التقرير غير موجود أو لا يطابق الطالب والمادة.');
+  await ctx.answerCbQuery();
+  const student=await db.getStudentById(studentId);
+  const heading=`📄 ${student?.full_name||''} — ${reportDate(r)}\n`+
+    (r.score===null?'⏳ بانتظار التقييم':'✅ تم تقييم هذا التقرير — '+reportRatingLabel(r));
+  const keyboard=Markup.inlineKeyboard([[
+    callbackButton('✅ جيد',`sr_rate:${reportId}:${studentId}:${subjectId}:${ssId}:good`),
+    callbackButton('🟡 مقبول',`sr_rate:${reportId}:${studentId}:${subjectId}:${ssId}:acceptable`),
+    callbackButton('🔴 ضعيف',`sr_rate:${reportId}:${studentId}:${subjectId}:${ssId}:weak`),
+  ],[callbackButton('↩️ التقارير',reportQueueButton(studentId,subjectId,ssId))]]);
+  try{
+    if(r.telegram_file_id&&['document','photo'].includes(r.file_kind)){
+      const caption=heading+(r.note?'\n\n'+r.note:'');
+      const opts={caption:caption.slice(0,1024),...keyboard};
+      if(caption.length>1024)await ctx.reply(caption.slice(1024));
+      if(r.file_kind==='document')await ctx.replyWithDocument(r.telegram_file_id,opts);
+      else await ctx.replyWithPhoto(r.telegram_file_id,opts);
+    }else{
+      const body=heading+'\n\n'+(r.note||'');
+      for(let offset=0;offset<body.length;offset+=3900){
+        const last=offset+3900>=body.length;
+        await ctx.reply(body.slice(offset,offset+3900),last?keyboard:{});
+      }
+    }
+    // Remove the stale pending queue controls only after the report was delivered.
+    await ctx.editMessageReplyMarkup({inline_keyboard:[]}).catch(()=>{});
+  }catch(err){
+    console.warn('تعذر عرض التقرير:',err.description||err.message);
+    return ctx.reply('تعذر عرض محتوى التقرير. لم يُغيّر تقييمه؛ حاول عرضه مجددًا.');
+  }
+});
+bot.action(/^sr_rate:(\d+):(\d+):(\d+):(\d+):(good|acceptable|weak)$/,async ctx=>{
+  const [,reportId,studentId,subjectId,ssId]=ctx.match.slice(0,5).map(Number);
+  const rating=ctx.match[5];
+  if(!await teacherOwnsSubject(ctx,subjectId,ssId))return ctx.answerCbQuery('غير مصرح.');
   if(!await access.reportMatches(reportId,studentId,subjectId,ssId))return ctx.answerCbQuery('التقرير لا يطابق الطالب أو المادة أو الموسم.');
-  await studies.setReportItemRating(reportId, rating, ctx.from.id);
-  const summary = await studies.getReportGradingSummary(studentId, subjectId, ssId);
+  const saved=await studies.setReportItemRating(reportId,rating,ctx.from.id);
+  if(!saved)return ctx.answerCbQuery('التقرير لم يعد موجودًا.');
   await ctx.answerCbQuery('حُفظ التقييم ✅');
-  return ctx.reply(
-    `✅ حُفظ مستوى هذا التقرير: ${studies.REPORT_RATINGS[rating].label}.\n` +
-      `المُقيَّمة: ${Number(summary.graded)} من ${Number(summary.total)} | جيد ${Number(summary.good)} · مقبول ${Number(summary.acceptable)} · ضعيف ${Number(summary.weak)}\n` +
-      'افتح قائمة تقييم تقارير الطالب لاعتماد درجته بعد اكتمال تقييم تقاريره.'
-  );
+  const status='✅ تم تقييم هذا التقرير — '+studies.REPORT_RATINGS[rating].label;
+  const message=ctx.callbackQuery?.message;
+  const extra=Markup.inlineKeyboard([[callbackButton(status,`sr_item:${reportId}:${studentId}:${subjectId}:${ssId}`)]]);
+  try{
+    if(message?.photo||message?.document)await ctx.editMessageCaption((status+'\n'+(message.caption||'').replace(/^.*(?:بانتظار التقييم|تم تقييم هذا التقرير).*$/m,'')).slice(0,1024),extra);
+    else if(message?.text)await ctx.editMessageText((status+'\n'+message.text.replace(/^.*(?:بانتظار التقييم|تم تقييم هذا التقرير).*$/m,'')).slice(0,4096),extra);
+    else await ctx.editMessageReplyMarkup(extra.reply_markup);
+  }catch{await ctx.editMessageReplyMarkup(extra.reply_markup).catch(()=>{});await ctx.reply(status);}
+  return renderStudentReportQueue(ctx,studentId,subjectId,ssId);
 });
 
 bot.action(/sr_apply:(\d+):(\d+):(\d+)/, async (ctx) => {
