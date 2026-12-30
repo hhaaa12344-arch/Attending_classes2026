@@ -2266,7 +2266,7 @@ bot.hears(STUDENT_PARTICIPATION_GROUP_BUTTON, async (ctx) => {
   return openStudentSubmenu(ctx, '🗂️ المباحثات والتقارير — اختر:', [
     ['🗓️ جدول المباحثات', '📖 المباحثات والتقارير'],
     ['🎯 درجات المباحثات والتقارير', '📄 إرسال تقرير'],
-    ...(student && !isInPreview(ctx) && (await reportMessaging.list(ctx.from.id,'student')).length ? [[reportChat.STUDENT_BUTTON]] : []),
+    ...(student && !isInPreview(ctx) && (await studies.listStudentSubjects(student.id)).some(s=>s.mode==='report') ? [[reportChat.STUDENT_BUTTON]] : []),
   ]);
 });
 
