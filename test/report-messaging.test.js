@@ -1,0 +1,46 @@
+'use strict';
+const test=require('node:test'),assert=require('node:assert/strict');
+const {testDatabase}=require('./helpers.cjs');
+const {initSchema,createReportMessaging}=require('../reportMessaging');
+let db,studies,chat,student,teacher,mode;
+test.before(async()=>{
+  ({db,studies}=await testDatabase());await initSchema(db.pool);await initSchema(db.pool);
+  chat=createReportMessaging(db.pool);
+  const stage=await db.addStage('مرحلة المراسلة');
+  const ss=(await db.listStageSeasons(stage.id))[0].id;
+  const sub=await db.addSubject(stage.id,'فقه المراسلة','rm');
+  student=await db.createStudent(650001,'طالب تقارير',stage.id);
+  await db.confirmOfficialStudent(student.id);
+  await studies.setParticipationMode(student.id,sub.id,ss,'report');
+  mode=(await db.pool.query('SELECT id FROM participation_modes WHERE student_id=$1',[student.id])).rows[0].id;
+  teacher=(await db.pool.query("INSERT INTO teachers(full_name,telegram_id) VALUES('أستاذ المادة',650002) RETURNING *")).rows[0];
+  await db.pool.query('INSERT INTO teaching_assignments(teacher_id,subject_id,stage_season_id) VALUES($1,$2,$3)',[teacher.id,sub.id,ss]);
+});
+test.after(async()=>{if(db)await db.pool.end();});
+test('eligible student, assigned professor, private two-way messages and unread status',async()=>{
+  const s=Number(student.telegram_id),t=Number(teacher.telegram_id);
+  assert.equal((await chat.list(s,'student')).length,1);
+  assert.equal((await chat.list(t,'teacher')).length,0);
+  const input={actor:s,role:'student',mode,teacher:teacher.id,body:'سؤال دراسي',key:'test:1'};
+  await assert.rejects(chat.send({...input,actor:999}));
+  const m=await chat.send(input);assert.ok(m.id);
+  assert.equal((await chat.send(input)).duplicate,true);
+  const row=(await db.pool.query('SELECT * FROM notification_outbox WHERE dedupe_key=$1',['report-chat:'+m.id])).rows[0];
+  assert.equal(Number(row.chat_id),t);assert.match(JSON.stringify(row.payload),/مشترك بالتقارير/);assert.match(JSON.stringify(row.payload),/مرحلة المراسلة/);
+  assert.equal(Number((await chat.list(t,'teacher'))[0].unread),1);
+  await assert.rejects(chat.history(999,'teacher',mode,teacher.id));
+  await chat.markRead(t,'teacher',mode,teacher.id,[m.id]);
+  assert.equal(Number((await chat.list(t,'teacher'))[0].unread),0);
+  const answer=await chat.send({...input,actor:t,role:'teacher',body:'الجواب',key:'test:2'});
+  const reply=(await db.pool.query('SELECT * FROM notification_outbox WHERE dedupe_key=$1',['report-chat:'+answer.id])).rows[0];
+  assert.equal(Number(reply.chat_id),s);assert.equal(Number((await chat.list(s,'student'))[0].unread),1);
+  assert.equal((await chat.history(s,'student',mode,teacher.id)).messages.length,2);
+});
+test('feature announcement only once; revoked report participation denies access',async()=>{
+  assert.deepEqual(await chat.announce(),{students:1,teachers:1});
+  assert.deepEqual(await chat.announce(),{students:0,teachers:0});
+  assert.equal((await db.pool.query("SELECT * FROM notification_outbox WHERE dedupe_key LIKE 'report-chat-launch:%'")).rows.length,2);
+  await db.pool.query("UPDATE participation_modes SET mode='mubahatha' WHERE id=$1",[mode]);
+  assert.equal((await chat.list(Number(student.telegram_id),'student')).length,0);
+  await assert.rejects(chat.history(Number(teacher.telegram_id),'teacher',mode,teacher.id));
+});
