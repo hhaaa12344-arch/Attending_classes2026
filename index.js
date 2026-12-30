@@ -3,6 +3,8 @@ require('dotenv').config();
 const { Telegraf, Markup } = require('telegraf');
 const db = require('./db');
 const studies = require('./studies');
+const reportChat = require('./reportMessaging');
+const reportMessaging = reportChat.createReportMessaging(db.pool);
 const instituteLinks = require('./instituteLinks').createInstituteLinks(db.pool);
 const { initIntegritySchema } = require('./integrity');
 const access = require('./access').createAccess(db.pool);
@@ -233,6 +235,7 @@ const STUDENT_MORE_GROUP_BUTTON = '🔗 المزيد';
 const LEGACY_STUDENT_ACTIVITY_BUTTON = '📋 إجازاتي وإنذاراتي';
 const LEGACY_STUDENT_ACTIVITY_BUTTON_2 = '📋 إجازاتي وتنبيهاتي';
 const STUDENT_MENU_BUTTONS = new Set([
+  reportChat.STUDENT_BUTTON,
   STUDENT_LEAVE_GROUP_BUTTON,
   STUDENT_PARTICIPATION_GROUP_BUTTON,
   STUDENT_MORE_GROUP_BUTTON,
@@ -259,6 +262,7 @@ const STUDENT_MENU_BUTTONS = new Set([
 // زر تعبئة مرئي كمساحة فارغة لرفع زر لوحة الأستاذ عن حافة شاشة الهاتف.
 const TEACHER_MENU_SPACER = '\u3164';
 const TEACHER_MENU_BUTTONS = new Set([
+  reportChat.TEACHER_BUTTON,
   '💬 التواصل مع طالب معين',
   '📣 رسالة جماعية',
   '🔗 روابط المعهد',
@@ -448,7 +452,7 @@ function teacherMainMenu() {
     [replyButton('👥 المجموعات'), replyButton('🗓️ جدول المباحثات')],
     [replyButton('📝 الامتحانات'), replyButton('🏁 إنهاء الموسم')],
     [replyButton('✏️ تحرير الدرجات'), replyButton('📄 تقارير الطلبة')],
-    [replyButton('🔗 روابط المجموعات')],
+    [replyButton('🔗 روابط المجموعات'), replyButton(reportChat.TEACHER_BUTTON)],
     [replyButton('🔗 روابط المعهد')],
     [replyButton('💬 التواصل مع طالب معين'), replyButton('📣 رسالة جماعية')],
     [replyButton('🖥️ فتح لوحة الأستاذ')],
@@ -1536,6 +1540,7 @@ bot.on('text', async (ctx, next) => {
 
   const state = userState.get(ctx.from.id);
   if (!state) return next();
+  if(state.action==='report_chat_compose')return reportChatCompose(ctx,state);
   if(state.action==='contact_search'){
     const q=String(ctx.message.text||'').trim();
     if(!q||q.length>150)return ctx.reply('أرسل الاسم أو جزءًا منه، حتى 150 حرفًا.');
@@ -2248,6 +2253,8 @@ bot.action('menu_previous_lessons', async (ctx) => {
   return showTodayLessons(ctx,{previous:true});
 });
 
+const reportChatCompose = reportMessaging.install({bot,userState,isInPreview,wakeNotifications:()=>outboxWorker.tick({force:true})});
+
 bot.hears('📚 دروس اليوم', (ctx) => showTodayLessons(ctx));
 
 bot.hears(STUDENT_LEAVE_GROUP_BUTTON, (ctx) =>
@@ -2259,6 +2266,7 @@ bot.hears(STUDENT_PARTICIPATION_GROUP_BUTTON, async (ctx) => {
   return openStudentSubmenu(ctx, '🗂️ المباحثات والتقارير — اختر:', [
     ['🗓️ جدول المباحثات', '📖 المباحثات والتقارير'],
     ['🎯 درجات المباحثات والتقارير', '📄 إرسال تقرير'],
+    ...(student && !isInPreview(ctx) && (await reportMessaging.list(ctx.from.id,'student')).length ? [[reportChat.STUDENT_BUTTON]] : []),
   ]);
 });
 
@@ -7220,6 +7228,7 @@ async function main() {
   await studies.initStudiesSchema();
   await require('./examScoreRounding').roundExistingExamScores(db.pool);
   await initIntegritySchema(db.pool);
+  await reportChat.initSchema(db.pool);
   await require('./discussionOutageRepair').initSchema(db.pool);
   await stageCorrections.initSchema();
   await instituteLinks.initSchema();
@@ -7230,6 +7239,8 @@ async function main() {
   const attendanceRepair = await require('./attendanceKindRepair').repairLateMarkedAttendance(db.pool);
   if (attendanceRepair.repaired) console.log(`صُحّح ${attendanceRepair.repaired} سجل حضور إداري كان لا يظهر في تقرير الطالب ✅`);
   backups.start();
+  try { console.log('REPORT_CHAT_LAUNCH '+JSON.stringify(await reportMessaging.announce())); }
+  catch(err) { console.error('Report chat announcement failed:',err.message); }
   console.log('تم تجهيز قاعدة البيانات ✅');
   // Exactly the authorized dates, once per database. Existing starts/decisions are excluded.
   // Notifications persist without expires_at; only each recipient's decision completes a case.
