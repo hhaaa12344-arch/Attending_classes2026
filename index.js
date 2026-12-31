@@ -234,7 +234,10 @@ const STUDENT_PARTICIPATION_GROUP_BUTTON = '🗂️ المباحثات والت�
 const STUDENT_MORE_GROUP_BUTTON = '🔗 المزيد';
 const LEGACY_STUDENT_ACTIVITY_BUTTON = '📋 إجازاتي وإنذاراتي';
 const LEGACY_STUDENT_ACTIVITY_BUTTON_2 = '📋 إجازاتي وتنبيهاتي';
+const PREP_ACCOUNT_BUTTON='🎓 عرض الحساب الدراسي';
+const prepAccountStudents=new Set();
 const STUDENT_MENU_BUTTONS = new Set([
+  PREP_ACCOUNT_BUTTON,
   reportChat.STUDENT_BUTTON,
   STUDENT_LEAVE_GROUP_BUTTON,
   STUDENT_PARTICIPATION_GROUP_BUTTON,
@@ -404,6 +407,7 @@ function studentMainMenu(student = null) {
     rows.push([replyButton(STUDENT_PARTICIPATION_GROUP_BUTTON)]);
   }
   rows[rows.length - 1].push(replyButton(STUDENT_MORE_GROUP_BUTTON));
+  if(student && prepAccountStudents.has(Number(student.id))) rows.push([replyButton(PREP_ACCOUNT_BUTTON)]);
   return Markup.keyboard(rows).resize().persistent();
 }
 
@@ -1182,6 +1186,15 @@ async function startStudentRegistration(ctx,codeOnly=false){
     '• للأستاذ: أرسل كود تفعيل الأستاذ الذي زوّدتك به الإدارة بدلًا من كتابة الاسم.\n'+
     '• للطالب المسجّل سابقًا الذي يستخدم حساب تليجرام جديدًا: أرسل كود نقل الحساب من الإدارة لاستعادة سجلك، ولا تسجّل كطالب جديد.',backOnlyMenu());
 }
+
+bot.hears(PREP_ACCOUNT_BUTTON,async ctx=>{
+  if(ctx.chat?.type!=='private'||isInPreview(ctx))return;
+  const student=await effectiveStudent(ctx);
+  if(!student?.is_active||!prepAccountStudents.has(Number(student.id)))return ctx.reply('هذه الخدمة خاصة بطلبة التمهيدي المشمولين. للاستفسار راجع شؤون الطلبة.');
+  if(process.env.ADMIN_WEB_ENABLED!=='true'||!process.env.ADMIN_WEB_URL)return ctx.reply('الخدمة غير متاحة حاليًا.');
+  const link=new URL('/prep22',process.env.ADMIN_WEB_URL).href;
+  return ctx.reply('افتح النموذج لتسجيل بياناتك أو عرضها بعد الحفظ.',Markup.inlineKeyboard([[Markup.button.webApp('🎓 إنشاء / عرض الحساب',link)]]));
+});
 
 bot.start(async (ctx) => {
   if(ctx.chat?.type!=='private')return;
@@ -7229,6 +7242,12 @@ async function main() {
   await require('./examScoreRounding').roundExistingExamScores(db.pool);
   await initIntegritySchema(db.pool);
   await reportChat.initSchema(db.pool);
+  if(process.env.ADMIN_WEB_ENABLED==='true'){
+    try {
+      const list=await db.pool.query('SELECT student_id FROM prep22_accounts');
+      for(const row of list.rows)prepAccountStudents.add(Number(row.student_id));
+    }catch(err){console.warn('Prep 22 menu unavailable',err.code);}
+  }
   await require('./discussionOutageRepair').initSchema(db.pool);
   await stageCorrections.initSchema();
   await instituteLinks.initSchema();
