@@ -41,10 +41,12 @@ function createAdminServer({db,studies,adminData,scheduler,botToken,adminIds,ori
     let acquired=false;
     try{
       const url=new URL(req.url,'http://local.invalid');
+      if(url.pathname==='/prep22'||url.pathname.startsWith('/prep22/'))return await prepPortal(req,res,url,db,botToken,origin,json);
       if(await teacherWeb(req,res,url))return;
       const files={'/admin':'index.html','/admin/':'index.html','/admin/app.js':'app.js','/admin/styles.css':'styles.css'};
       if(req.method==='GET'&&files[url.pathname]) {
         const filename=files[url.pathname];res.setHeader('Content-Type',filename.endsWith('.js')?'text/javascript; charset=utf-8':filename.endsWith('.css')?'text/css; charset=utf-8':'text/html; charset=utf-8');
+        if(filename==='app.js')return res.end((await fs.readFile(path.join(__dirname,'admin',filename),'utf8'))+'\n;('+prepAdminMenu.toString()+')();');
         return res.end(await fs.readFile(path.join(__dirname,'admin',filename)));
       }
       if(req.method==='GET'&&url.pathname==='/healthz')return json(res,200,{ok:true});
@@ -71,6 +73,7 @@ function createAdminServer({db,studies,adminData,scheduler,botToken,adminIds,ori
       if(req.method==='POST'&&route==='/browser-ticket')return json(res,200,{ticket:browserTickets.issue(token)});
       if(req.method==='POST'&&route==='/logout'){sessions.revoke(token);return json(res,200,{ok:true});}
       if(req.method==='GET'){
+        if(route==='/prep22')return json(res,200,(await db.pool.query('SELECT s.id,s.full_name,f.email,f.saved_at FROM prep22_accounts f JOIN students s ON s.id=f.student_id ORDER BY s.full_name')).rows);
         if(route==='/stages')result=await adminData.stages(q.seasonId?positiveInt(q.seasonId):null);
         else if(route==='/discussion-outage-repair')result=await discussionOutageRepair.status();
         else if(/^\/stages\/\d+$/.test(route))result=await adminData.stage(positiveInt(route.split('/')[2]),q.seasonId?positiveInt(q.seasonId):null);
@@ -465,3 +468,115 @@ async function startAdminServer(options) {
   await new Promise((resolve,reject)=>{server.once('error',reject);server.listen(port,'0.0.0.0',resolve);});return server;
 }
 module.exports={createAdminServer,startAdminServer,readJson};
+
+const portalCrypto=require('node:crypto');
+function portalSecret(token,id,value,open=false){
+  const key=portalCrypto.hkdfSync('sha256',Buffer.from(token),Buffer.from('prep-22-v1'),Buffer.from(String(id)),32);
+  if(!open){
+    const iv=portalCrypto.randomBytes(12), cipher=portalCrypto.createCipheriv('aes-256-gcm',key,iv);
+    const data=Buffer.concat([cipher.update(value,'utf8'),cipher.final()]);
+    return Buffer.concat([iv,cipher.getAuthTag(),data]).toString('base64');
+  }
+  const buf=Buffer.from(value,'base64'), cipher=portalCrypto.createDecipheriv('aes-256-gcm',key,buf.subarray(0,12));
+  cipher.setAuthTag(buf.subarray(12,28));
+  return Buffer.concat([cipher.update(buf.subarray(28)),cipher.final()]).toString('utf8');
+}
+const portalHtml=`<!doctype html><html lang="ar" dir="rtl"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>حساب الموقع الدراسي</title><link rel="stylesheet" href="/prep22/style.css">
+<script defer src="https://telegram.org/js/telegram-web-app.js?63"></script><script defer src="/prep22/student.js"></script>
+<main><small>معهد تراث الأنبياء • المرحلة التمهيدية</small><h1>حساب الموقع الدراسي</h1>
+<p id="status" role="status">جارٍ التحقق من حساب تليغرام…</p>
+<form hidden id="entry" method="post"><label>البريد الإلكتروني<input type="email" dir="ltr" id="mail" required maxlength="254" autocomplete="email"></label>
+<label>كلمة مرور جديدة للموقع الدراسي<input type="password" dir="ltr" id="pwd" minlength="6" maxlength="128" required autocomplete="new-password"></label>
+<p>اختر ستة أحرف أو أرقام على الأقل. لا تستخدم كلمة مرور بريدك أو تليغرام.</p>
+<label>تأكيد كلمة المرور<input type="password" dir="ltr" id="again" required autocomplete="new-password"></label>
+<button id="save">حفظ بيانات الحساب</button></form>
+<section hidden id="view"><p>البريد الإلكتروني</p><b id="address" dir="ltr"></b>
+<p>كلمة المرور</p><input type="password" dir="ltr" id="secret" readonly autocomplete="off"><button id="show">عرض كلمة المرور</button>
+<p>للتصحيح، تواصل مع شؤون الطلبة.</p><a href="https://edu.turathalanbiaa.com/login">الدخول إلى الموقع بعد التفعيل</a></section></main></html>`;
+const portalCss='body{background:#f5f7f5;color:#183731;font:17px/1.65 Tahoma,Arial,sans-serif;margin:0}main{max-width:440px;margin:auto;padding:28px 20px}h1{font-size:24px}small,a{color:#156557}input,button{display:block;box-sizing:border-box;font:inherit;padding:11px;border:1px solid #bccdc7;border-radius:10px;width:100%;margin:6px 0 18px}button{background:#17594e;color:white;cursor:pointer}p{font-size:15px}b{overflow-wrap:anywhere}';
+function portalClient(){
+  const web=window.Telegram?.WebApp, el=id=>document.getElementById(id), note=t=>el('status').textContent=t;
+  web?.ready(); web?.expand();
+  let timer;
+  function hide(){el('secret').type='password';el('secret').value='';el('show').textContent='عرض كلمة المرور';clearTimeout(timer);}
+  document.addEventListener('visibilitychange',hide);
+  async function call(action,fields={}){
+    if(!web?.initData)throw Error('افتح حسابك من زر البوت داخل تليغرام.');
+    const response=await fetch('/prep22/account',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({initData:web.initData,action,...fields})});
+    const data=await response.json();
+    if(!response.ok)throw Error(data.error||'أعد فتح النموذج من البوت.');
+    return data;
+  }
+  function render(data){
+    el('entry').hidden=!!data.email;el('view').hidden=!data.email;
+    el('address').textContent=data.email||'';
+    note(data.email?'تم حفظ بياناتكم. سنشعركم عند تفعيل الحساب على الموقع الدراسي.':'أدخل بيانات حسابك للامتحانات النهائية. يمكنك عرضها لاحقًا من الزر نفسه.');
+  }
+  el('entry').onsubmit=async e=>{
+    e.preventDefault();
+    if(el('pwd').value!==el('again').value)return note('كلمتا المرور غير متطابقتين.');
+    el('save').disabled=true;
+    try{render(await call('save',{email:el('mail').value,password:el('pwd').value}));el('entry').reset();}
+    catch(err){note(err.message);}finally{el('save').disabled=false;}
+  };
+  el('show').onclick=async()=>{
+    if(el('secret').value)return hide();
+    el('show').disabled=true;
+    try{const data=await call('show');if(document.hidden)return;el('secret').type='text';el('secret').value=data.password;el('show').textContent='إخفاء كلمة المرور';timer=setTimeout(hide,15000);}
+    catch(err){note(err.message);}finally{el('show').disabled=false;}
+  };
+  call('read').then(render).catch(err=>note(err.message));
+}
+async function prepPortal(req,res,url,db,botToken,origin,json){
+  const path=url.pathname;
+  if(req.method==='GET'){
+    const asset=new Map([['/prep22',['text/html',portalHtml]],['/prep22/style.css',['text/css',portalCss]],['/prep22/student.js',['text/javascript','('+portalClient.toString()+')()']]]).get(path);
+    if(!asset)return json(res,404,{});
+    res.setHeader('Content-Type',asset[0]+'; charset=utf-8');return res.end(asset[1]);
+  }
+  if(req.method!=='POST'||path!=='/prep22/account'||req.headers.origin!==origin)return json(res,403,{});
+  try{
+    const {initData,action,email,password}=await readJson(req);
+    let actor;
+    try{
+      const uid=JSON.parse(new URLSearchParams(initData).get('user')).id;
+      actor=validateInitData(initData,botToken,[uid]);
+    }catch{return json(res,403,{error:'أعد فتح النموذج من زر البوت داخل تليغرام.'});}
+    const access=await db.pool.query(`SELECT f.student_id,f.email FROM prep22_accounts f JOIN students s ON s.id=f.student_id AND s.telegram_id=f.telegram_id JOIN enrollments e ON e.student_id=s.id AND e.stage_season_id=3 AND e.status='active' JOIN stage_seasons ss ON ss.id=e.stage_season_id AND ss.stage_id=s.stage_id AND ss.is_active WHERE s.is_active AND f.telegram_id=$1`,[actor.id]);
+    const row=access.rows[0];
+    if(!row)return json(res,403,{error:'هذا النموذج مخصص للمشمولين من طلبة التمهيدي. راجع شؤون الطلبة.'});
+    if(action==='read')return json(res,200,{email:row.email});
+    if(action==='show'&&row.email){
+      const result=await db.pool.query('SELECT encrypted FROM prep22_accounts WHERE student_id=$1 AND telegram_id=$2',[row.student_id,actor.id]);
+      return json(res,200,{password:portalSecret(botToken,row.student_id,result.rows[0].encrypted,true)});
+    }
+    if(action!=='save')return json(res,400,{});
+    const mail=typeof email==='string'?email.trim().toLowerCase():'';
+    if(mail.length>254||!/^[_a-z0-9.+%-]+@[a-z0-9.-]+\.[a-z]{2,63}$/.test(mail)||mail.includes('..'))return json(res,400,{error:'أدخل بريدًا إلكترونيًا صحيحًا.'});
+    if(typeof password!=='string'||Array.from(password).length<6||password.length>128||/\s/.test(password))return json(res,400,{error:'أدخل ستة أحرف أو أرقام على الأقل دون فراغات.'});
+    const result=await db.pool.query(`UPDATE prep22_accounts SET email=$1,encrypted=$2,saved_at=now() WHERE student_id=$3 AND telegram_id=$4 AND email IS NULL RETURNING email`,[mail,portalSecret(botToken,row.student_id,password),row.student_id,actor.id]);
+    if(!result.rowCount)return json(res,409,{error:'سُجل الحساب مسبقًا. أعد فتح النموذج.'});
+    return json(res,200,{email:mail});
+  }catch(err){return json(res,err.code==='23505'?409:400,{error:err.code==='23505'?'البريد مستخدم. راجع شؤون الطلبة.':'تعذر إكمال الطلب. أعد فتح النموذج أو راجع شؤون الطلبة.'});}
+}
+
+function prepAdminMenu(){
+  const nav=document.querySelector('.sidebar nav');
+  if(!nav)return;
+  const btn=document.createElement('button');
+  btn.className='nav';btn.textContent='حسابات التمهيدي 22';nav.append(btn);
+  btn.onclick=async()=>{
+    try{
+      const request=++sequence;
+      const rows=await api('/prep22');
+      if(request!==sequence)return;
+      view='prep22';currentStage=null;setNav('prep22');btn.classList.add('active');
+      document.querySelector('#breadcrumb').textContent='المعهد / حسابات التمهيدي';
+      const saved=rows.filter(r=>r.email).length;
+      setContent(head('حسابات التمهيدي • الدورة 22','المشمولون '+rows.length+'، سجّلوا بياناتهم '+saved+'، المتبقون '+(rows.length-saved))+
+        '<div class="table-wrap"><table><thead><tr><th>رقم الطالب</th><th>الاسم</th><th>البريد الإلكتروني</th><th>الحالة</th></tr></thead><tbody>'+
+        rows.map(r=>'<tr><td>'+esc(r.id)+'</td><td>'+esc(r.full_name)+'</td><td dir="ltr">'+esc(r.email||'—')+'</td><td>'+(r.email?'حُفظت البيانات':'بانتظار التسجيل')+'</td></tr>').join('')+'</tbody></table></div>');
+    }catch(err){notify(err.message,true);}
+  };
+}
