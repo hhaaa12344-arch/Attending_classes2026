@@ -72,6 +72,31 @@ function createAdminServer({db,studies,adminData,scheduler,botToken,adminIds,ori
       let result,m;
       if(req.method==='POST'&&route==='/browser-ticket')return json(res,200,{ticket:browserTickets.issue(token)});
       if(req.method==='POST'&&route==='/logout'){sessions.revoke(token);return json(res,200,{ok:true});}
+      if(req.method==='POST'&&route==='/prep22/registered.md'){
+        if(req.headers.origin!==origin)throw appError('مصدر الطلب غير مسموح.','FORBIDDEN',403);
+        const body=await readJson(req);
+        if(body.confirmed!==true||body.purpose!=='create-study-account')throw appError('يجب تأكيد تنزيل بيانات إنشاء الحسابات.','BAD_REQUEST',400);
+        const rows=(await db.pool.query(`SELECT s.id,s.full_name,ss.stage_name_snapshot AS stage_name,f.email,f.encrypted,f.saved_at
+          FROM prep22_accounts f
+          JOIN students s ON s.id=f.student_id AND s.telegram_id=f.telegram_id AND s.is_active
+          JOIN enrollments e ON e.student_id=s.id AND e.stage_season_id=3 AND e.status='active'
+          JOIN stage_seasons ss ON ss.id=e.stage_season_id AND ss.stage_id=s.stage_id AND ss.is_active
+          WHERE f.email IS NOT NULL AND f.encrypted IS NOT NULL ORDER BY s.full_name,s.id`)).rows;
+        let records;
+        try{
+          records=rows.map(r=>({student_id:r.id,full_name:r.full_name,stage:r.stage_name||'المرحلة التمهيدية',email:r.email,
+            password:portalSecret(botToken,r.id,r.encrypted,true),registered_at:r.saved_at}));
+        }catch{throw appError('تعذر تجهيز كلمة مرور أحد الحسابات. لم يُنزّل الملف. راجع إعدادات التشفير.','NOT_AVAILABLE',409);}
+        // JSON within a Markdown fence preserves every character of each original password.
+        const payload=JSON.stringify(records,null,2);
+        const fence='`'.repeat(Math.max(3,...(payload.match(/`+/g)||[]).map(x=>x.length+1)));
+        const content='# حسابات الموقع الدراسي — التمهيدي، الدورة 22\n\nعدد الطلبة المسجلين المشمولين: '+records.length+
+          '\n\nخاص بالإدارة: يحتوي على كلمات مرور الموقع الدراسي. يستخدم لإنشاء الحسابات فقط، ويحذف بعد انتهاء العمل.\n\n'+fence+'json\n'+payload+'\n'+fence+'\n';
+        await audit(actor.id,'prep22_export_registered','stage_season',3,null,{purpose:'create-study-account',count:records.length});
+        res.setHeader('Content-Type','text/markdown; charset=utf-8');
+        res.setHeader('Content-Disposition','attachment; filename="prep22-registered.md"');
+        return res.end(content);
+      }
       if(req.method==='POST'&&/^\/prep22\/\d+\/provision-password$/.test(route)){
         if(req.headers.origin!==origin)throw appError('مصدر الطلب غير مسموح.','FORBIDDEN',403);
         const id=positiveInt(route.split('/')[2]);
@@ -506,7 +531,7 @@ const portalHtml=`<!doctype html><html lang="ar" dir="rtl"><meta charset="utf-8"
 <p id="status" role="status">جارٍ التحقق من حساب تليغرام…</p>
 <form hidden id="entry" method="post"><label>البريد الإلكتروني<input type="email" dir="ltr" id="mail" required maxlength="254" autocomplete="email"></label>
 <label>كلمة مرور جديدة للموقع الدراسي<input type="password" dir="ltr" id="pwd" minlength="6" maxlength="128" required autocomplete="new-password"></label>
-<p>اختر ستة أحرف أو أرقام على الأقل. لا تستخدم كلمة مرور بريدك أو تليغرام. ستستخدم إدارة المعهد كلمة مرور الموقع هذه لإنشاء حسابك الدراسي. تحفظ البيانات مشفّرة في السيرفر.</p>
+<p>اختر ستة أحرف أو أرقام على الأقل. لا تستخدم كلمة مرور بريدك أو تليغرام. ستستخدم إدارة المعهد كلمة مرور الموقع هذه لإنشاء حسابك الدراسي، ويمكنها تنزيل البيانات في ملف خاص بإنشاء الحسابات. تحفظ البيانات مشفّرة في السيرفر.</p>
 <label>تأكيد كلمة المرور<input type="password" dir="ltr" id="again" required autocomplete="new-password"></label>
 <button id="save">حفظ بيانات الحساب</button></form>
 <section hidden id="view"><p>البريد الإلكتروني</p><b id="address" dir="ltr"></b>
@@ -593,12 +618,30 @@ function prepAdminMenu(){
       document.querySelector('#breadcrumb').textContent='المعهد / حسابات التمهيدي';
       const saved=rows.filter(r=>r.email).length;
       setContent(head('حسابات التمهيدي • الدورة 22','المشمولون '+rows.length+'، سجّلوا بياناتهم '+saved+'، المتبقون '+(rows.length-saved))+
-        '<p>انسخ البريد وكلمة مرور الموقع لكل طالب مسجّل والصقهما في نموذج إنشاء الحساب أو تغيير كلمة المرور في الموقع الدراسي. لا تُصدّر كلمات المرور في ملفات.</p>'+
+        '<p>انسخ البريد وكلمة مرور الموقع لكل طالب مسجّل والصقهما في نموذج إنشاء الحساب أو تغيير كلمة المرور في الموقع الدراسي. يمكن تنزيل بيانات المسجلين في ملف خاص بالإدارة لإنشاء الحسابات.</p>'+
         '<p><a href="https://hz.turathalanbiaa.com/student/create/1" target="_blank" rel="noopener noreferrer">فتح إضافة طالب في الموقع الدراسي</a></p>'+
         '<label>بحث باسم الطالب أو بريده <input id="prep22-search" type="search" autocomplete="off"></label> <label><input id="prep22-ready" type="checkbox" checked> عرض المسجّلين فقط</label>'+
+        '<p><button type="button" class="primary" id="prep22-export">تنزيل بيانات المسجّلين (MD)</button></p>'+
         '<p id="prep22-status" role="status"></p>'+
         '<div class="table-wrap"><table><thead><tr><th>رقم الطالب</th><th>الاسم</th><th>البريد الإلكتروني</th><th>الحالة</th><th>إنشاء الحساب</th></tr></thead><tbody id="prep22-rows"></tbody></table></div>');
       const root=document.querySelector('#prep22-rows'), search=document.querySelector('#prep22-search'), ready=document.querySelector('#prep22-ready'), status=document.querySelector('#prep22-status');
+      const exportButton=document.querySelector('#prep22-export');
+      exportButton.disabled=!saved;
+      exportButton.onclick=async()=>{
+        if(exportButton.disabled)return;
+        exportButton.disabled=true;
+        try{
+          if(!await confirmAction('يتضمن الملف كلمات مرور الموقع الدراسي الأصلية لجميع المسجلين المشمولين. احفظه في مكان آمن واحذفه بعد إنشاء الحسابات. هل تريد تنزيله؟'))return;
+          if(request!==sequence)return;
+          status.textContent='جارٍ تجهيز الملف…';
+          const blob=await api('/prep22/registered.md',{purpose:'create-study-account',confirmed:true},'POST','blob');
+          if(request!==sequence)return;
+          const url=URL.createObjectURL(blob), link=document.createElement('a');
+          link.href=url;link.download='prep22-registered.md';link.click();setTimeout(()=>URL.revokeObjectURL(url),10000);
+          status.textContent='تم تجهيز ملف بيانات المسجلين بصيغة MD. احذفه بعد انتهاء العمل.';
+        }catch(err){status.textContent=err.message||'تعذر تجهيز الملف.';}
+        finally{exportButton.disabled=!saved;}
+      };
       function draw(){
         const q=search.value.trim().toLowerCase();
         const matched=rows.filter(r=>(!ready.checked||r.email)&&(!q||[r.id,r.full_name,r.email].some(v=>String(v||'').toLowerCase().includes(q))));
