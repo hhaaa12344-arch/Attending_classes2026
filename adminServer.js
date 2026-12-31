@@ -72,6 +72,24 @@ function createAdminServer({db,studies,adminData,scheduler,botToken,adminIds,ori
       let result,m;
       if(req.method==='POST'&&route==='/browser-ticket')return json(res,200,{ticket:browserTickets.issue(token)});
       if(req.method==='POST'&&route==='/logout'){sessions.revoke(token);return json(res,200,{ok:true});}
+      if(req.method==='POST'&&/^\/prep22\/\d+\/provision-password$/.test(route)){
+        if(req.headers.origin!==origin)throw appError('مصدر الطلب غير مسموح.','FORBIDDEN',403);
+        const id=positiveInt(route.split('/')[2]);
+        const body=await readJson(req);
+        if(body.purpose!=='create-study-account')throw appError('يجب تأكيد غرض إنشاء حساب الموقع الدراسي.','BAD_REQUEST',400);
+        const row=(await db.pool.query(`SELECT f.encrypted FROM prep22_accounts f
+          JOIN students s ON s.id=f.student_id AND s.telegram_id=f.telegram_id AND s.is_active
+          JOIN enrollments e ON e.student_id=s.id AND e.stage_season_id=3 AND e.status='active'
+          JOIN stage_seasons ss ON ss.id=e.stage_season_id AND ss.stage_id=s.stage_id AND ss.is_active
+          WHERE f.student_id=$1 AND f.email IS NOT NULL AND f.encrypted IS NOT NULL`,[id])).rows[0];
+        if(!row)throw appError('لا توجد بيانات حساب محفوظة لهذا الطالب المشمول.','NOT_FOUND',404);
+        let password;
+        try{password=portalSecret(botToken,id,row.encrypted,true);}catch{throw appError('تعذر تجهيز كلمة المرور. راجع إعدادات التشفير.','NOT_AVAILABLE',409);}
+        // Record the individual provisioning action, never the password or encrypted value.
+        await audit(actor.id,'prep22_provision_password','student',id,null,{purpose:'create-study-account'});
+        return json(res,200,{password});
+      }
+
       if(req.method==='GET'){
         if(route==='/prep22')return json(res,200,(await db.pool.query('SELECT s.id,s.full_name,f.email,f.saved_at FROM prep22_accounts f JOIN students s ON s.id=f.student_id ORDER BY s.full_name')).rows);
         if(route==='/stages')result=await adminData.stages(q.seasonId?positiveInt(q.seasonId):null);
@@ -488,12 +506,12 @@ const portalHtml=`<!doctype html><html lang="ar" dir="rtl"><meta charset="utf-8"
 <p id="status" role="status">جارٍ التحقق من حساب تليغرام…</p>
 <form hidden id="entry" method="post"><label>البريد الإلكتروني<input type="email" dir="ltr" id="mail" required maxlength="254" autocomplete="email"></label>
 <label>كلمة مرور جديدة للموقع الدراسي<input type="password" dir="ltr" id="pwd" minlength="6" maxlength="128" required autocomplete="new-password"></label>
-<p>اختر ستة أحرف أو أرقام على الأقل. لا تستخدم كلمة مرور بريدك أو تليغرام.</p>
+<p>اختر ستة أحرف أو أرقام على الأقل. لا تستخدم كلمة مرور بريدك أو تليغرام. ستستخدم إدارة المعهد كلمة مرور الموقع هذه لإنشاء حسابك الدراسي. تحفظ البيانات مشفّرة في السيرفر.</p>
 <label>تأكيد كلمة المرور<input type="password" dir="ltr" id="again" required autocomplete="new-password"></label>
 <button id="save">حفظ بيانات الحساب</button></form>
 <section hidden id="view"><p>البريد الإلكتروني</p><b id="address" dir="ltr"></b>
 <p>كلمة المرور</p><input type="password" dir="ltr" id="secret" readonly autocomplete="off"><button id="show">عرض كلمة المرور</button>
-<p>للتصحيح، تواصل مع شؤون الطلبة.</p><a href="https://edu.turathalanbiaa.com/login">الدخول إلى الموقع بعد التفعيل</a></section></main></html>`;
+<p>تستخدم الإدارة كلمة مرور الموقع لغرض إنشاء حسابك الدراسي. للتصحيح، تواصل مع شؤون الطلبة.</p><a href="https://edu.turathalanbiaa.com/login">الدخول إلى الموقع بعد التفعيل</a></section></main></html>`;
 const portalCss='body{background:#f5f7f5;color:#183731;font:17px/1.65 Tahoma,Arial,sans-serif;margin:0}main{max-width:440px;margin:auto;padding:28px 20px}h1{font-size:24px}small,a{color:#156557}input,button{display:block;box-sizing:border-box;font:inherit;padding:11px;border:1px solid #bccdc7;border-radius:10px;width:100%;margin:6px 0 18px}button{background:#17594e;color:white;cursor:pointer}p{font-size:15px}b{overflow-wrap:anywhere}';
 function portalClient(){
   const web=window.Telegram?.WebApp, el=id=>document.getElementById(id), note=t=>el('status').textContent=t;
@@ -565,7 +583,7 @@ function prepAdminMenu(){
   const nav=document.querySelector('.sidebar nav');
   if(!nav)return;
   const btn=document.createElement('button');
-  btn.className='nav';btn.textContent='حسابات التمهيدي 22';nav.append(btn);
+  btn.className='nav';btn.dataset.prep22='1';btn.textContent='حسابات التمهيدي 22';nav.append(btn);
   btn.onclick=async()=>{
     try{
       const request=++sequence;
@@ -575,8 +593,42 @@ function prepAdminMenu(){
       document.querySelector('#breadcrumb').textContent='المعهد / حسابات التمهيدي';
       const saved=rows.filter(r=>r.email).length;
       setContent(head('حسابات التمهيدي • الدورة 22','المشمولون '+rows.length+'، سجّلوا بياناتهم '+saved+'، المتبقون '+(rows.length-saved))+
-        '<div class="table-wrap"><table><thead><tr><th>رقم الطالب</th><th>الاسم</th><th>البريد الإلكتروني</th><th>الحالة</th></tr></thead><tbody>'+
-        rows.map(r=>'<tr><td>'+esc(r.id)+'</td><td>'+esc(r.full_name)+'</td><td dir="ltr">'+esc(r.email||'—')+'</td><td>'+(r.email?'حُفظت البيانات':'بانتظار التسجيل')+'</td></tr>').join('')+'</tbody></table></div>');
+        '<p>انسخ البريد وكلمة مرور الموقع لكل طالب مسجّل والصقهما في نموذج إنشاء الحساب أو تغيير كلمة المرور في الموقع الدراسي. لا تُصدّر كلمات المرور في ملفات.</p>'+
+        '<p><a href="https://hz.turathalanbiaa.com/student/create/1" target="_blank" rel="noopener noreferrer">فتح إضافة طالب في الموقع الدراسي</a></p>'+
+        '<label>بحث باسم الطالب أو بريده <input id="prep22-search" type="search" autocomplete="off"></label> <label><input id="prep22-ready" type="checkbox" checked> عرض المسجّلين فقط</label>'+
+        '<p id="prep22-status" role="status"></p>'+
+        '<div class="table-wrap"><table><thead><tr><th>رقم الطالب</th><th>الاسم</th><th>البريد الإلكتروني</th><th>الحالة</th><th>إنشاء الحساب</th></tr></thead><tbody id="prep22-rows"></tbody></table></div>');
+      const root=document.querySelector('#prep22-rows'), search=document.querySelector('#prep22-search'), ready=document.querySelector('#prep22-ready'), status=document.querySelector('#prep22-status');
+      function draw(){
+        const q=search.value.trim().toLowerCase();
+        const matched=rows.filter(r=>(!ready.checked||r.email)&&(!q||[r.id,r.full_name,r.email].some(v=>String(v||'').toLowerCase().includes(q))));
+        root.innerHTML=matched.map(r=>'<tr><td>'+esc(r.id)+'</td><td>'+esc(r.full_name)+'</td><td dir="ltr">'+esc(r.email||'—')+'</td><td>'+(r.email?'حُفظت البيانات':'بانتظار التسجيل')+'</td><td>'+(r.email?'<button type="button" data-prep-email="'+esc(r.id)+'">نسخ البريد</button> <button type="button" data-prep-password="'+esc(r.id)+'">نسخ كلمة مرور الموقع</button>':'—')+'</td></tr>').join('');
+        if(!matched.length)root.innerHTML='<tr><td colspan="5">لا توجد نتائج مطابقة.</td></tr>';
+      }
+      search.oninput=draw;ready.onchange=draw;
+      root.addEventListener('click',async event=>{
+        const control=event.target.closest('button[data-prep-email],button[data-prep-password]');
+        if(!control)return;
+        const id=control.dataset.prepEmail||control.dataset.prepPassword;
+        const row=rows.find(r=>String(r.id)===id&&r.email);
+        if(!row)return;
+        if(!navigator.clipboard?.writeText){status.textContent='افتح لوحة الإدارة في متصفح يدعم الحافظة عبر HTTPS.';return;}
+        control.disabled=true;
+        status.textContent='جارٍ النسخ…';
+        try{
+          if(control.dataset.prepEmail){await navigator.clipboard.writeText(row.email);}
+          else if(typeof ClipboardItem==='function'&&navigator.clipboard.write){
+            // Keep the browser user gesture active; the secret is retrieved only for this one clipboard write.
+            await navigator.clipboard.write([new ClipboardItem({'text/plain':api('/prep22/'+id+'/provision-password',{purpose:'create-study-account'},'POST').then(data=>new Blob([data.password],{type:'text/plain'}))})]);
+          }else{
+            const data=await api('/prep22/'+id+'/provision-password',{purpose:'create-study-account'},'POST');
+            await navigator.clipboard.writeText(data.password);
+          }
+          status.textContent=control.dataset.prepEmail?'تم نسخ البريد للطالب '+row.full_name:'تم نسخ كلمة مرور الموقع للطالب '+row.full_name+'؛ الصقها في الحقلين مباشرة ثم امسح الحافظة.';
+        }catch(err){status.textContent='تعذر النسخ. تحقّق من صلاحية الحافظة وافتح اللوحة في متصفح حديث.';}
+        finally{control.disabled=false;}
+      });
+      draw();
     }catch(err){notify(err.message,true);}
   };
 }
