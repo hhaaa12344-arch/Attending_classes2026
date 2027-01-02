@@ -67,6 +67,7 @@ const bot = new Telegraf(BOT_TOKEN);
 // Dedicated sender keeps backups outside automatic UI message cleanup.
 const { BUTTON: BACKUP_BUTTON, initBackupSchema, createBackups } = require('./backups');
 const backupTelegram = require('./backupTransport').createBackupTelegram(BOT_TOKEN);
+const prepExportTelegram = require('./backupTransport').createBackupTelegram(BOT_TOKEN,{timeoutMs:120000});
 const backups = createBackups({pool:db.pool,telegram:backupTelegram,adminIds:ADMIN_IDS});
 const {STUDENT_BUTTON: GUIDE_BUTTON, ADMIN_BUTTON: GUIDE_ADMIN_BUTTON}=require('./studentGuideContent');
 const {initStudentGuideSchema,createStudentGuide}=require('./studentGuide');
@@ -3536,20 +3537,31 @@ bot.action(/^prep22_export:([a-f0-9-]{36})$/,async ctx=>{
   if(prepExportsInFlight.has(ctx.from.id))return ctx.answerCbQuery('جارٍ تجهيز الملف.');
   userState.delete(ctx.from.id);
   prepExportsInFlight.add(ctx.from.id);
-  try{
-    await ctx.answerCbQuery('جارٍ تجهيز الملف…');
-    const {content,count}=await prep22RegisteredMarkdown(db.pool,BOT_TOKEN);
-    if(!count)return ctx.reply('لا توجد حسابات مكتملة حاليًا.');
-    await db.pool.query(`INSERT INTO admin_audit_log(actor_id,action,entity_type,entity_id,before_data,after_data)
-      VALUES($1,'prep22_export_registered','stage_season',3,NULL,$2::jsonb)`,
-      [ctx.from.id,JSON.stringify({purpose:'create-study-account',count,channel:'telegram'})]);
-    await sendMarkdownDoc(ctx,'prep22-registered',content,{caption:'📄 حسابات التمهيدي 22 — '+count+' طالبًا. خاص بالإدارة فقط؛ احذف الملف بعد الاستخدام.'});
-    try{await ctx.editMessageReplyMarkup({inline_keyboard:[]});}catch{}
-  }catch(err){
-    // The upload error may contain request details: never log it verbatim.
-    console.warn('Prep22 export failed',err.code||err.response?.error_code||err.name);
-    await ctx.reply('تعذر إرسال الملف. أعد المحاولة من زر حسابات التمهيدي أو راجع الإدارة.');
-  }finally{prepExportsInFlight.delete(ctx.from.id);}
+  // A document upload can outlast the polling handler's deadline. Acknowledge first,
+  // then use the separate sized multipart uploader without blocking student replies.
+  try{await ctx.answerCbQuery('جارٍ تجهيز الملف…');}catch{}
+  const chatId=ctx.chat.id, actorId=ctx.from.id;
+  void (async()=>{
+    let phase='prepare';
+    try{
+      const {content,count}=await prep22RegisteredMarkdown(db.pool,BOT_TOKEN);
+      if(!count){await bot.telegram.sendMessage(chatId,'لا توجد حسابات مكتملة حاليًا.');return;}
+      phase='audit';
+      await db.pool.query(`INSERT INTO admin_audit_log(actor_id,action,entity_type,entity_id,before_data,after_data)
+        VALUES($1,'prep22_export_registered','stage_season',3,NULL,$2::jsonb)`,
+        [actorId,JSON.stringify({purpose:'create-study-account',count,channel:'telegram'})]);
+      phase='upload';
+      const sent=await prepExportTelegram.sendDocument(chatId,{source:Buffer.from(content,'utf8'),filename:'prep22-registered.md'},
+        {caption:'📄 حسابات التمهيدي 22 — '+count+' طالبًا. خاص بالإدارة فقط؛ احذف الملف بعد الاستخدام.'});
+      if(!sent?.document?.file_id)throw Error('UPLOAD_NOT_CONFIRMED');
+      console.log('Prep22 export delivered',count);
+      try{await ctx.editMessageReplyMarkup({inline_keyboard:[]});}catch{}
+    }catch(err){
+      // Never log request details, file contents, or credentials.
+      console.warn('Prep22 export failed',phase,err.code||err.response?.error_code||err.name);
+      try{await bot.telegram.sendMessage(chatId,'تعذر إرسال الملف. أعد المحاولة من زر حسابات التمهيدي.');}catch{}
+    }finally{prepExportsInFlight.delete(actorId);}
+  })();
 });
 
 bot.action('admin_students', openStudentManagement);
@@ -7443,6 +7455,7 @@ async function gracefulShutdown(signal) {
   for (const t of timers) clearInterval(t);
   outboxWorker.stop();
   await backups.stop();
+  prepExportTelegram.abortPending();
   tgQueue.stop();
   if(adminServer) await new Promise(resolve=>adminServer.close(resolve));
   try {
