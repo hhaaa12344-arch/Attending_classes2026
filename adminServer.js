@@ -76,23 +76,8 @@ function createAdminServer({db,studies,adminData,scheduler,botToken,adminIds,ori
         if(req.headers.origin!==origin)throw appError('مصدر الطلب غير مسموح.','FORBIDDEN',403);
         const body=await readJson(req);
         if(body.confirmed!==true||body.purpose!=='create-study-account')throw appError('يجب تأكيد تنزيل بيانات إنشاء الحسابات.','BAD_REQUEST',400);
-        const rows=(await db.pool.query(`SELECT s.id,s.full_name,ss.stage_name_snapshot AS stage_name,f.email,f.encrypted,f.saved_at
-          FROM prep22_accounts f
-          JOIN students s ON s.id=f.student_id AND s.telegram_id=f.telegram_id AND s.is_active
-          JOIN enrollments e ON e.student_id=s.id AND e.stage_season_id=3 AND e.status='active'
-          JOIN stage_seasons ss ON ss.id=e.stage_season_id AND ss.stage_id=s.stage_id AND ss.is_active
-          WHERE f.email IS NOT NULL AND f.encrypted IS NOT NULL ORDER BY s.full_name,s.id`)).rows;
-        let records;
-        try{
-          records=rows.map(r=>({student_id:r.id,full_name:r.full_name,stage:r.stage_name||'المرحلة التمهيدية',email:r.email,
-            password:portalSecret(botToken,r.id,r.encrypted,true),registered_at:r.saved_at}));
-        }catch{throw appError('تعذر تجهيز كلمة مرور أحد الحسابات. لم يُنزّل الملف. راجع إعدادات التشفير.','NOT_AVAILABLE',409);}
-        // JSON within a Markdown fence preserves every character of each original password.
-        const payload=JSON.stringify(records,null,2);
-        const fence='`'.repeat(Math.max(3,...(payload.match(/`+/g)||[]).map(x=>x.length+1)));
-        const content='# حسابات الموقع الدراسي — التمهيدي، الدورة 22\n\nعدد الطلبة المسجلين المشمولين: '+records.length+
-          '\n\nخاص بالإدارة: يحتوي على كلمات مرور الموقع الدراسي. يستخدم لإنشاء الحسابات فقط، ويحذف بعد انتهاء العمل.\n\n'+fence+'json\n'+payload+'\n'+fence+'\n';
-        await audit(actor.id,'prep22_export_registered','stage_season',3,null,{purpose:'create-study-account',count:records.length});
+        const {content,count}=await prep22RegisteredMarkdown(db.pool,botToken);
+        await audit(actor.id,'prep22_export_registered','stage_season',3,null,{purpose:'create-study-account',count});
         res.setHeader('Content-Type','text/markdown; charset=utf-8');
         res.setHeader('Content-Disposition','attachment; filename="prep22-registered.md"');
         return res.end(content);
@@ -510,7 +495,7 @@ async function startAdminServer(options) {
   if(!Number.isInteger(port)||port<1||port>65535)throw new Error('Invalid PORT');
   await new Promise((resolve,reject)=>{server.once('error',reject);server.listen(port,'0.0.0.0',resolve);});return server;
 }
-module.exports={createAdminServer,startAdminServer,readJson};
+module.exports={createAdminServer,startAdminServer,readJson,prep22RegisteredMarkdown,createPrep22Reminders};
 
 const portalCrypto=require('node:crypto');
 function portalSecret(token,id,value,open=false){
@@ -524,6 +509,62 @@ function portalSecret(token,id,value,open=false){
   cipher.setAuthTag(buf.subarray(12,28));
   return Buffer.concat([cipher.update(buf.subarray(28)),cipher.final()]).toString('utf8');
 }
+async function prep22RegisteredMarkdown(pool,botToken){
+  const rows=(await pool.query(`SELECT s.id,s.full_name,ss.stage_name_snapshot AS stage_name,f.email,f.encrypted,f.saved_at
+    FROM prep22_accounts f
+    JOIN students s ON s.id=f.student_id AND s.telegram_id=f.telegram_id AND s.is_active
+    JOIN enrollments e ON e.student_id=s.id AND e.stage_season_id=3 AND e.status='active'
+    JOIN stage_seasons ss ON ss.id=e.stage_season_id AND ss.stage_id=s.stage_id AND ss.is_active
+    WHERE f.email IS NOT NULL AND f.encrypted IS NOT NULL ORDER BY s.full_name,s.id`)).rows;
+  let records;
+  try{
+    records=rows.map(r=>({student_id:r.id,full_name:r.full_name,stage:r.stage_name||'المرحلة التمهيدية',email:r.email,
+      password:portalSecret(botToken,r.id,r.encrypted,true),registered_at:r.saved_at}));
+  }catch{throw appError('تعذر تجهيز كلمة مرور أحد الحسابات. لم يُنزّل الملف. راجع إعدادات التشفير.','NOT_AVAILABLE',409);}
+  // JSON within a Markdown fence preserves every character of each original password.
+  const payload=JSON.stringify(records,null,2);
+  const fence='`'.repeat(Math.max(3,...(payload.match(/`+/g)||[]).map(x=>x.length+1)));
+  const content='# حسابات الموقع الدراسي — التمهيدي، الدورة 22\n\nعدد الطلبة المسجلين المشمولين: '+records.length+
+    '\n\nخاص بالإدارة: يحتوي على كلمات مرور الموقع الدراسي. يستخدم لإنشاء الحسابات فقط، ويحذف بعد انتهاء العمل.\n\n'+fence+'json\n'+payload+'\n'+fence+'\n';
+  return {content,count:records.length};
+}
+// Only the explicitly enrolled final-exam cohort, never other preparatory students.
+const prep22PendingSql=`SELECT s.id AS student_id,s.telegram_id
+  FROM prep22_accounts f
+  JOIN students s ON s.id=f.student_id AND s.telegram_id=f.telegram_id AND s.is_active
+  JOIN enrollments e ON e.student_id=s.id AND e.stage_season_id=3 AND e.status='active'
+  JOIN stage_seasons ss ON ss.id=e.stage_season_id AND ss.stage_id=s.stage_id AND ss.is_active
+  WHERE f.email IS NULL AND f.encrypted IS NULL`;
+function createPrep22Reminders(pool,{url,tz='Asia/Baghdad',hour=18}){
+  const text='📌 تذكير من شؤون الطلبة\n\nأنت مشمول بأداء الامتحانات النهائية، ولم تسجل بيانات حسابك في الموقع الدراسي بعد.\nيرجى إدخال بريدك الإلكتروني وكلمة مرور جديدة خاصة بموقع المعهد من الزر أدناه.\nسيتم إشعارك بعد تفعيل الحساب.';
+  const extra={reply_markup:{inline_keyboard:[[{text:'🎓 تسجيل حساب الموقع الدراسي',web_app:{url}}]]}};
+  const dateInfo=async(at)=>(await pool.query(`SELECT to_char(t.at AT TIME ZONE $1,'YYYY-MM-DD') AS day,
+    EXTRACT(HOUR FROM t.at AT TIME ZONE $1)::int AS hour,
+    (((t.at AT TIME ZONE $1)::date+1)::timestamp AT TIME ZONE $1) AS expires
+    FROM (SELECT COALESCE($2::timestamptz,now()) AS at) t`,[tz,at])).rows[0];
+  async function sweep({at=null}={}){
+    const today=await dateInfo(at);
+    if(today.hour<hour)return {queued:0};
+    const rows=(await pool.query(prep22PendingSql+' ORDER BY s.id')).rows;
+    let queued=0;
+    for(const row of rows){
+      const r=await enqueueNotification(pool,{key:'prep22-reminder:'+today.day+':'+row.student_id,
+        chatId:row.telegram_id,text,extra,expiresAt:today.expires});
+      queued+=r.rowCount;
+    }
+    return {queued,eligible:rows.length};
+  }
+  async function prepareNotification(job,{at=null}={}){
+    const match=/^prep22-reminder:(\d{4}-\d{2}-\d{2}):(\d+)$/.exec(job.dedupe_key);
+    if(!match)return null;
+    const today=await dateInfo(at);
+    if(today.day!==match[1]||today.hour<hour)return null;
+    const row=(await pool.query(prep22PendingSql+' AND s.id=$1',[Number(match[2])])).rows[0];
+    if(!row||String(row.telegram_id)!==String(job.chat_id))return null;
+    return [text,extra];
+  }
+  return {sweep,prepareNotification};
+}
 const portalHtml=`<!doctype html><html lang="ar" dir="rtl"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>حساب الموقع الدراسي</title><link rel="stylesheet" href="/prep22/style.css">
 <script defer src="https://telegram.org/js/telegram-web-app.js?63"></script><script defer src="/prep22/student.js"></script>
@@ -531,7 +572,7 @@ const portalHtml=`<!doctype html><html lang="ar" dir="rtl"><meta charset="utf-8"
 <p id="status" role="status">جارٍ التحقق من حساب تليغرام…</p>
 <form hidden id="entry" method="post"><label>البريد الإلكتروني<input type="email" dir="ltr" id="mail" required maxlength="254" autocomplete="email"></label>
 <label>كلمة مرور جديدة للموقع الدراسي<input type="password" dir="ltr" id="pwd" minlength="6" maxlength="128" required autocomplete="new-password"></label>
-<p>اختر ستة أحرف أو أرقام على الأقل. لا تستخدم كلمة مرور بريدك أو تليغرام. ستستخدم إدارة المعهد كلمة مرور الموقع هذه لإنشاء حسابك الدراسي، ويمكنها تنزيل البيانات في ملف خاص بإنشاء الحسابات. تحفظ البيانات مشفّرة في السيرفر.</p>
+<p>اختر ستة أحرف أو أرقام على الأقل. لا تستخدم كلمة مرور بريدك أو تليغرام. ستستخدم إدارة المعهد كلمة مرور الموقع هذه لإنشاء حسابك الدراسي، ويمكنها تنزيل البيانات في ملف خاص بالإدارة لإنشاء الحسابات، بما في ذلك عبر محادثة البوت الخاصة بالإدارة. تحفظ البيانات مشفّرة في السيرفر.</p>
 <label>تأكيد كلمة المرور<input type="password" dir="ltr" id="again" required autocomplete="new-password"></label>
 <button id="save">حفظ بيانات الحساب</button></form>
 <section hidden id="view"><p>البريد الإلكتروني</p><b id="address" dir="ltr"></b>
