@@ -55,7 +55,7 @@ function createOutboxWorker(pool, queue, deleteMessage = null, { prepareNotifica
         const job = rows[0];
         if (!job) {nextPoll=Date.now()+5000;break;}
         try {
-          const beforeSend = prepareNotification && job.dedupe_key.startsWith('weekly-report:') ? async () => {
+          const beforeSend = prepareNotification && (job.dedupe_key.startsWith('weekly-report:') || job.dedupe_key.startsWith('prep22-reminder:')) ? async () => {
             const payload = await prepareNotification(job);
             if (payload === null) return null;
             job.payload = payload;
