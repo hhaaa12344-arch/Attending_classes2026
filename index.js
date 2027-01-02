@@ -17,6 +17,7 @@ const discussionOutageRepair = require('./discussionOutageRepair').createDiscuss
 const duplicateStudents = require('./duplicateStudents').createDuplicateStudents(db.pool);
 const {editDiscussionMessage,answerDiscussionCallback,endAttendanceMessage}=require('./discussionFlow');
 const studentReminders = require('./studentReminders');
+const {prep22RegisteredMarkdown,createPrep22Reminders}=require('./adminServer');
 const { randomUUID } = require('node:crypto');
 const {
   extractFirstUrl,
@@ -89,10 +90,14 @@ const weeklyReportReminders = require('./weeklyReportReminders').createWeeklyRep
   sendDays: studies.REPORT_SEND_DAYS, lateDays: studies.REPORT_LATE_DAYS, tz: studies.SCHEDULE_TZ,
   dayNames: { 1: 'الاثنين', 2: 'الثلاثاء', 3: 'الأربعاء', 4: 'الخميس', 5: 'الجمعة', 6: 'السبت', 7: 'الأحد' },
 });
+const prep22Reminders=process.env.ADMIN_WEB_ENABLED==='true'&&process.env.ADMIN_WEB_URL
+  ?createPrep22Reminders(db.pool,{url:new URL('/prep22',process.env.ADMIN_WEB_URL).href}):null;
 const outboxWorker = require('./outbox').createOutboxWorker(db.pool,tgQueue,bot.telegram.deleteMessage.bind(bot.telegram),
   // تنبيهات «لم ترسل تقرير هذا الأسبوع» متوقفة افتراضيًا (أزعجت الطلبة). لإعادتها: WEEKLY_REPORT_REMINDERS=on
   // وأي تنبيه منها عالق في الطابور يُسقَط دون إرسال.
-  {prepareNotification:REPORT_REMINDERS_ENABLED?weeklyReportReminders.prepareNotification:async()=>null});
+  {prepareNotification:job=>job.dedupe_key.startsWith('prep22-reminder:')
+    ?prep22Reminders?.prepareNotification(job)??null
+    :REPORT_REMINDERS_ENABLED?weeklyReportReminders.prepareNotification(job):null});
 const broadcasts = require('./broadcasts').createBroadcasts(db.pool);
 const accountLinks = require('./accountLinks').createAccountLinks(db.pool);
 // Both background sends and replies share the same rate limiter.
@@ -235,6 +240,7 @@ const STUDENT_MORE_GROUP_BUTTON = '🔗 المزيد';
 const LEGACY_STUDENT_ACTIVITY_BUTTON = '📋 إجازاتي وإنذاراتي';
 const LEGACY_STUDENT_ACTIVITY_BUTTON_2 = '📋 إجازاتي وتنبيهاتي';
 const PREP_ACCOUNT_BUTTON='🎓 عرض الحساب الدراسي';
+const PREP_ADMIN_EXPORT_BUTTON='📥 حسابات التمهيدي (MD)';
 const prepAccountStudents=new Set();
 const STUDENT_MENU_BUTTONS = new Set([
   PREP_ACCOUNT_BUTTON,
@@ -277,6 +283,7 @@ const TEACHER_MENU_BUTTONS = new Set([
 ]);
 
 const ADMIN_MENU_BUTTONS = new Set([
+  PREP_ADMIN_EXPORT_BUTTON,
   '💬 التواصل مع طالب معين',
   '📣 رسالة جماعية',
   GUIDE_ADMIN_BUTTON,
@@ -481,7 +488,7 @@ function adminMainMenu() {
     ['📝 الامتحانات', '🏁 إنهاء الموسم'],
     ['✏️ تحرير الدرجات', '📄 تقارير الطلبة'],
     ['🔗 روابط المجموعات'],
-    ['🖥️ لوحة الإدارة'],
+    ['🖥️ لوحة الإدارة',PREP_ADMIN_EXPORT_BUTTON],
     ['⚙️ إدارة روابط المعهد', BACKUP_BUTTON],
     [GUIDE_ADMIN_BUTTON],
     [BACK_BUTTON, '❌ إلغاء العملية'],
@@ -3503,7 +3510,48 @@ async function openAdminWeb(ctx){
   return ctx.reply('افتح لوحة إدارة المعهد:',Markup.inlineKeyboard([[Markup.button.webApp('🖥️ فتح لوحة الإدارة',process.env.ADMIN_WEB_URL)]]));
 }
 bot.hears('🖥️ لوحة الإدارة',openAdminWeb);
-bot.command('admin_web',openAdminWeb);
+bot.command('admin_web',openAdminWeb); 
+// This export is only delivered to the requesting administrator's own private Telegram chat.
+const prepExportsInFlight=new Set();
+function canExportPrep(ctx){return isAdmin(ctx)&&!isInPreview(ctx)&&ctx.chat?.type==='private'&&ctx.chat.id===ctx.from.id;}
+async function askPrepExport(ctx){
+  if(!canExportPrep(ctx))return;
+  const nonce=randomUUID();
+  userState.set(ctx.from.id,{action:'prep22_export',nonce});
+  return ctx.reply('📥 تنزيل بيانات المسجّلين — التمهيدي 22\n\nيحتوي الملف على الأسماء والبريد وكلمات مرور الموقع الأصلية. سيُرسل إلى محادثتك الخاصة مع البوت فقط؛ احفظه بأمان واحذف الرسالة والملف بعد إنشاء الحسابات.',
+    Markup.inlineKeyboard([[callbackButton('✅ تأكيد إرسال ملف MD',`prep22_export:${nonce}`)],[callbackButton('❌ إلغاء','prep22_export_cancel')]]));
+}
+bot.hears(PREP_ADMIN_EXPORT_BUTTON,askPrepExport);
+bot.command('prep22_export',askPrepExport);
+bot.action('prep22_export_cancel',async ctx=>{
+  if(!canExportPrep(ctx))return ctx.answerCbQuery('غير مصرح.');
+  if(userState.get(ctx.from.id)?.action==='prep22_export')userState.delete(ctx.from.id);
+  await ctx.answerCbQuery('أُلغي التنزيل.');
+  try{await ctx.editMessageReplyMarkup({inline_keyboard:[]});}catch{}
+});
+bot.action(/^prep22_export:([a-f0-9-]{36})$/,async ctx=>{
+  if(!canExportPrep(ctx))return ctx.answerCbQuery('غير مصرح.');
+  const state=userState.get(ctx.from.id);
+  if(state?.action!=='prep22_export'||state.nonce!==ctx.match[1])return ctx.answerCbQuery('أعد طلب الملف من القائمة.',{show_alert:true});
+  if(prepExportsInFlight.has(ctx.from.id))return ctx.answerCbQuery('جارٍ تجهيز الملف.');
+  userState.delete(ctx.from.id);
+  prepExportsInFlight.add(ctx.from.id);
+  try{
+    await ctx.answerCbQuery('جارٍ تجهيز الملف…');
+    const {content,count}=await prep22RegisteredMarkdown(db.pool,BOT_TOKEN);
+    if(!count)return ctx.reply('لا توجد حسابات مكتملة حاليًا.');
+    await db.pool.query(`INSERT INTO admin_audit_log(actor_id,action,entity_type,entity_id,before_data,after_data)
+      VALUES($1,'prep22_export_registered','stage_season',3,NULL,$2::jsonb)`,
+      [ctx.from.id,JSON.stringify({purpose:'create-study-account',count,channel:'telegram'})]);
+    await sendMarkdownDoc(ctx,'prep22-registered',content,{caption:'📄 حسابات التمهيدي 22 — '+count+' طالبًا. خاص بالإدارة فقط؛ احذف الملف بعد الاستخدام.'});
+    try{await ctx.editMessageReplyMarkup({inline_keyboard:[]});}catch{}
+  }catch(err){
+    // The upload error may contain request details: never log it verbatim.
+    console.warn('Prep22 export failed',err.code||err.response?.error_code||err.name);
+    await ctx.reply('تعذر إرسال الملف. أعد المحاولة من زر حسابات التمهيدي أو راجع الإدارة.');
+  }finally{prepExportsInFlight.delete(ctx.from.id);}
+});
+
 bot.action('admin_students', openStudentManagement);
 bot.hears('🎓 إدارة الطلبة', openStudentManagement);
 
@@ -7325,6 +7373,18 @@ async function main() {
                    WHERE dedupe_key LIKE 'weekly-report:%' AND status IN ('pending','sending')`)
       .then((r) => { if (r.rowCount) console.log(`Weekly report reminders disabled: cancelled ${r.rowCount} pending`); })
       .catch((err) => console.error('Cancel weekly report reminders failed:', err.message));
+  }
+  if(prep22Reminders){
+    let prepSweepRunning=false;
+    const sweepPrep22=async()=>{
+      if(prepSweepRunning)return;
+      prepSweepRunning=true;
+      try{const r=await prep22Reminders.sweep();if(r.queued)console.log('Prep22 reminders queued:',r.queued);}
+      catch(err){console.warn('Prep22 reminder sweep failed:',err.code||err.name);}
+      finally{prepSweepRunning=false;}
+    };
+    timers.push(setInterval(sweepPrep22,60*1000));
+    sweepPrep22();
   }
   // تنظيف الذاكرة كل خمس دقائق: حالات إدخال منتهية، وسجلات مجموعات قديمة
   timers.push(setInterval(cleanupMemory, 5 * 60 * 1000));
