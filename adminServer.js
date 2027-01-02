@@ -15,7 +15,7 @@ async function readJson(req) {
   try{const result=JSON.parse(Buffer.concat(chunks).toString());if(!result||Array.isArray(result)||typeof result!=='object')throw Error();return result;}
   catch{throw appError('بيانات غير صالحة.');}
 }
-function createAdminServer({db,studies,adminData,scheduler,botToken,adminIds,origin,wakeNotifications}) {
+function createAdminServer({db,studies,adminData,scheduler,botToken,adminIds,origin,wakeNotifications,onPrepAccountSaved}) {
   const overrides=require('./adminOverrides').createAdminOverrides(db.pool);
   const extraLessons=require('./extraLessons').createExtraLessons(db,{tz:studies.SCHEDULE_TZ});
   const reportGrants=require('./reportGrants').createReportGrants(db.pool,{tz:studies.SCHEDULE_TZ,acceptDays:[...new Set([...studies.REPORT_SEND_DAYS,...studies.REPORT_LATE_DAYS])]});
@@ -41,7 +41,7 @@ function createAdminServer({db,studies,adminData,scheduler,botToken,adminIds,ori
     let acquired=false;
     try{
       const url=new URL(req.url,'http://local.invalid');
-      if(url.pathname==='/prep22'||url.pathname.startsWith('/prep22/'))return await prepPortal(req,res,url,db,botToken,origin,json);
+      if(url.pathname==='/prep22'||url.pathname.startsWith('/prep22/'))return await prepPortal(req,res,url,db,botToken,origin,json,onPrepAccountSaved);
       if(await teacherWeb(req,res,url))return;
       const files={'/admin':'index.html','/admin/':'index.html','/admin/app.js':'app.js','/admin/styles.css':'styles.css'};
       if(req.method==='GET'&&files[url.pathname]) {
@@ -495,7 +495,7 @@ async function startAdminServer(options) {
   if(!Number.isInteger(port)||port<1||port>65535)throw new Error('Invalid PORT');
   await new Promise((resolve,reject)=>{server.once('error',reject);server.listen(port,'0.0.0.0',resolve);});return server;
 }
-module.exports={createAdminServer,startAdminServer,readJson,prep22RegisteredMarkdown,createPrep22Reminders};
+module.exports={createAdminServer,startAdminServer,readJson,prep22RegisteredMarkdown,createPrep22Reminders,prep22AccountStatus};
 
 const portalCrypto=require('node:crypto');
 function portalSecret(token,id,value,open=false){
@@ -528,6 +528,15 @@ async function prep22RegisteredMarkdown(pool,botToken){
     '\n\nخاص بالإدارة: يحتوي على كلمات مرور الموقع الدراسي. يستخدم لإنشاء الحسابات فقط، ويحذف بعد انتهاء العمل.\n\n'+fence+'json\n'+payload+'\n'+fence+'\n';
   return {content,count:records.length};
 }
+// Status lookup returns only the menu state, never account credentials.
+async function prep22AccountStatus(pool,studentId,telegramId){
+  const row=(await pool.query(`SELECT (f.email IS NOT NULL AND f.encrypted IS NOT NULL) AS saved
+    FROM prep22_accounts f JOIN students s ON s.id=f.student_id AND s.telegram_id=f.telegram_id AND s.is_active
+    JOIN enrollments e ON e.student_id=s.id AND e.stage_season_id=3 AND e.status='active'
+    JOIN stage_seasons ss ON ss.id=e.stage_season_id AND ss.stage_id=s.stage_id AND ss.is_active
+    WHERE s.id=$1 AND s.telegram_id=$2`,[studentId,telegramId])).rows[0];
+  return row?(row.saved?'saved':'pending'):null;
+}
 // Only the explicitly enrolled final-exam cohort, never other preparatory students.
 const prep22PendingSql=`SELECT s.id AS student_id,s.telegram_id
   FROM prep22_accounts f
@@ -537,7 +546,7 @@ const prep22PendingSql=`SELECT s.id AS student_id,s.telegram_id
   WHERE f.email IS NULL AND f.encrypted IS NULL`;
 function createPrep22Reminders(pool,{url,tz='Asia/Baghdad',hour=18}){
   const text='📌 تذكير من شؤون الطلبة\n\nأنت مشمول بأداء الامتحانات النهائية، ولم تسجل بيانات حسابك في الموقع الدراسي بعد.\nيرجى إدخال بريدك الإلكتروني وكلمة مرور جديدة خاصة بموقع المعهد من الزر أدناه.\nسيتم إشعارك بعد تفعيل الحساب.';
-  const extra={reply_markup:{inline_keyboard:[[{text:'🎓 تسجيل حساب الموقع الدراسي',web_app:{url}}]]}};
+  const extra={reply_markup:{inline_keyboard:[[{text:'🎓 إعداد الحساب الدراسي',web_app:{url}}]]}};
   const dateInfo=async(at)=>(await pool.query(`SELECT to_char(t.at AT TIME ZONE $1,'YYYY-MM-DD') AS day,
     EXTRACT(HOUR FROM t.at AT TIME ZONE $1)::int AS hour,
     (((t.at AT TIME ZONE $1)::date+1)::timestamp AT TIME ZONE $1) AS expires
@@ -568,7 +577,7 @@ function createPrep22Reminders(pool,{url,tz='Asia/Baghdad',hour=18}){
 const portalHtml=`<!doctype html><html lang="ar" dir="rtl"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>حساب الموقع الدراسي</title><link rel="stylesheet" href="/prep22/style.css">
 <script defer src="https://telegram.org/js/telegram-web-app.js?63"></script><script defer src="/prep22/student.js"></script>
-<main><small>معهد تراث الأنبياء • المرحلة التمهيدية</small><h1>حساب الموقع الدراسي</h1>
+<main><small>معهد تراث الأنبياء • المرحلة التمهيدية</small><h1 id="account-title">حساب الموقع الدراسي</h1>
 <p id="status" role="status">جارٍ التحقق من حساب تليغرام…</p>
 <form hidden id="entry" method="post"><label>البريد الإلكتروني<input type="email" dir="ltr" id="mail" required maxlength="254" autocomplete="email"></label>
 <label>كلمة مرور جديدة للموقع الدراسي<input type="password" dir="ltr" id="pwd" minlength="6" maxlength="128" required autocomplete="new-password"></label>
@@ -595,7 +604,8 @@ function portalClient(){
   function render(data){
     el('entry').hidden=!!data.email;el('view').hidden=!data.email;
     el('address').textContent=data.email||'';
-    note(data.email?'تم حفظ بياناتكم. سنشعركم عند تفعيل الحساب على الموقع الدراسي.':'أدخل بيانات حسابك للامتحانات النهائية. يمكنك عرضها لاحقًا من الزر نفسه.');
+    el('account-title').textContent=data.email?'عرض الحساب الدراسي':'إعداد الحساب الدراسي';
+    note(data.email?'تم حفظ بياناتكم. سنشعركم عند تفعيل الحساب على الموقع الدراسي.':'أدخل بريدك الإلكتروني وكلمة مرور جديدة للامتحانات النهائية، ثم اضغط حفظ بيانات الحساب.');
   }
   el('entry').onsubmit=async e=>{
     e.preventDefault();
@@ -612,7 +622,7 @@ function portalClient(){
   };
   call('read').then(render).catch(err=>note(err.message));
 }
-async function prepPortal(req,res,url,db,botToken,origin,json){
+async function prepPortal(req,res,url,db,botToken,origin,json,onPrepAccountSaved){
   const path=url.pathname;
   if(req.method==='GET'){
     const asset=new Map([['/prep22',['text/html',portalHtml]],['/prep22/style.css',['text/css',portalCss]],['/prep22/student.js',['text/javascript','('+portalClient.toString()+')()']]]).get(path);
@@ -641,6 +651,11 @@ async function prepPortal(req,res,url,db,botToken,origin,json){
     if(typeof password!=='string'||Array.from(password).length<6||password.length>128||/\s/.test(password))return json(res,400,{error:'أدخل ستة أحرف أو أرقام على الأقل دون فراغات.'});
     const result=await db.pool.query(`UPDATE prep22_accounts SET email=$1,encrypted=$2,saved_at=now() WHERE student_id=$3 AND telegram_id=$4 AND email IS NULL RETURNING email`,[mail,portalSecret(botToken,row.student_id,password),row.student_id,actor.id]);
     if(!result.rowCount)return json(res,409,{error:'سُجل الحساب مسبقًا. أعد فتح النموذج.'});
+    // Only notify after an actual successful save; failure to refresh Telegram
+    // must not undo a saved account or expose any account data.
+    if(typeof onPrepAccountSaved==='function')void Promise.resolve()
+      .then(()=>onPrepAccountSaved({studentId:row.student_id,telegramId:actor.id}))
+      .catch(err=>console.warn('Prep22 menu refresh failed',err.code||err.name));
     return json(res,200,{email:mail});
   }catch(err){return json(res,err.code==='23505'?409:400,{error:err.code==='23505'?'البريد مستخدم. راجع شؤون الطلبة.':'تعذر إكمال الطلب. أعد فتح النموذج أو راجع شؤون الطلبة.'});}
 }
