@@ -17,7 +17,7 @@ const discussionOutageRepair = require('./discussionOutageRepair').createDiscuss
 const duplicateStudents = require('./duplicateStudents').createDuplicateStudents(db.pool);
 const {editDiscussionMessage,answerDiscussionCallback,endAttendanceMessage}=require('./discussionFlow');
 const studentReminders = require('./studentReminders');
-const {prep22RegisteredMarkdown,createPrep22Reminders}=require('./adminServer');
+const {prep22RegisteredMarkdown,createPrep22Reminders,prep22AccountStatus}=require('./adminServer');
 const { randomUUID } = require('node:crypto');
 const {
   extractFirstUrl,
@@ -241,10 +241,10 @@ const STUDENT_MORE_GROUP_BUTTON = '🔗 المزيد';
 const LEGACY_STUDENT_ACTIVITY_BUTTON = '📋 إجازاتي وإنذاراتي';
 const LEGACY_STUDENT_ACTIVITY_BUTTON_2 = '📋 إجازاتي وتنبيهاتي';
 const PREP_ACCOUNT_BUTTON='🎓 عرض الحساب الدراسي';
+const PREP_SETUP_BUTTON='🎓 إعداد الحساب الدراسي';
 const PREP_ADMIN_EXPORT_BUTTON='📥 حسابات التمهيدي (MD)';
-const prepAccountStudents=new Set();
 const STUDENT_MENU_BUTTONS = new Set([
-  PREP_ACCOUNT_BUTTON,
+  PREP_ACCOUNT_BUTTON, PREP_SETUP_BUTTON,
   reportChat.STUDENT_BUTTON,
   STUDENT_LEAVE_GROUP_BUTTON,
   STUDENT_PARTICIPATION_GROUP_BUTTON,
@@ -337,11 +337,20 @@ async function blockIfPreview(ctx) {
 }
 
 // الطالب الفعّال: المنتحَل في وضع المعاينة، وإلا صاحب الحساب.
+async function withPrepAccountStatus(student){
+  if(!student?.is_active||process.env.ADMIN_WEB_ENABLED!=='true'||!process.env.ADMIN_WEB_URL)return student;
+  try{
+    return {...student,prepAccountStatus:await prep22AccountStatus(db.pool,student.id,student.telegram_id)};
+  }catch(err){
+    if(err.code!=='42P01')console.warn('Prep22 status unavailable',err.code||err.name);
+    return student;
+  }
+}
 async function effectiveStudent(ctx) {
   if(!ctx.from)return null;
   const pv = getPreview(ctx);
-  if (pv && pv.role === 'student') return db.getStudentById(pv.id);
-  return db.getStudentByTelegramId(ctx.from.id);
+  const student=pv&&pv.role==='student'?await db.getStudentById(pv.id):await db.getStudentByTelegramId(ctx.from.id);
+  return withPrepAccountStatus(student);
 }
 
 // الأستاذ الفعّال: المنتحَل في وضع المعاينة، وإلا صاحب الحساب (أو الأدمن بصلاحية أستاذ).
@@ -415,7 +424,7 @@ function studentMainMenu(student = null) {
     rows.push([replyButton(STUDENT_PARTICIPATION_GROUP_BUTTON)]);
   }
   rows[rows.length - 1].push(replyButton(STUDENT_MORE_GROUP_BUTTON));
-  if(student && prepAccountStudents.has(Number(student.id))) rows.push([replyButton(PREP_ACCOUNT_BUTTON)]);
+  if(student?.prepAccountStatus)rows.push([replyButton(student.prepAccountStatus==='saved'?PREP_ACCOUNT_BUTTON:PREP_SETUP_BUTTON)]);
   return Markup.keyboard(rows).resize().persistent();
 }
 
@@ -1195,14 +1204,21 @@ async function startStudentRegistration(ctx,codeOnly=false){
     '• للطالب المسجّل سابقًا الذي يستخدم حساب تليجرام جديدًا: أرسل كود نقل الحساب من الإدارة لاستعادة سجلك، ولا تسجّل كطالب جديد.',backOnlyMenu());
 }
 
-bot.hears(PREP_ACCOUNT_BUTTON,async ctx=>{
+// Accept both labels, including old persistent keyboards. Always resolve the
+// current status from the database, rather than trusting the button's text.
+bot.hears([PREP_ACCOUNT_BUTTON,PREP_SETUP_BUTTON],async ctx=>{
   if(ctx.chat?.type!=='private'||isInPreview(ctx))return;
-  const student=await effectiveStudent(ctx);
-  if(!student?.is_active||!prepAccountStudents.has(Number(student.id)))return ctx.reply('هذه الخدمة خاصة بطلبة التمهيدي المشمولين. للاستفسار راجع شؤون الطلبة.');
   if(process.env.ADMIN_WEB_ENABLED!=='true'||!process.env.ADMIN_WEB_URL)return ctx.reply('الخدمة غير متاحة حاليًا.');
+  const student=await effectiveStudent(ctx);
+  if(!student?.is_active||!student.prepAccountStatus)return ctx.reply('هذه الخدمة خاصة بطلبة التمهيدي المشمولين. للاستفسار راجع شؤون الطلبة.');
   const link=new URL('/prep22',process.env.ADMIN_WEB_URL).href;
-  return ctx.reply('افتح النموذج لتسجيل بياناتك أو عرضها بعد الحفظ.',Markup.inlineKeyboard([[Markup.button.webApp('🎓 إنشاء / عرض الحساب',link)]]));
+  const saved=student.prepAccountStatus==='saved';
+  const label=saved?PREP_ACCOUNT_BUTTON:PREP_SETUP_BUTTON;
+  if(ctx.message?.text!==label&&student.official_confirmed_at)await ctx.reply('تم تحديث قائمة حسابك الدراسي.',studentMainMenu(student));
+  return ctx.reply(saved?'اضغط لعرض البريد الإلكتروني وكلمة مرور حسابك الدراسي.':'لم تسجل حساب الموقع الدراسي بعد. اضغط إعداد الحساب وأدخل البريد الإلكتروني وكلمة مرور جديدة.',
+    Markup.inlineKeyboard([[Markup.button.webApp(label,link)]]));
 });
+
 
 bot.start(async (ctx) => {
   if(ctx.chat?.type!=='private')return;
@@ -7302,12 +7318,6 @@ async function main() {
   await require('./examScoreRounding').roundExistingExamScores(db.pool);
   await initIntegritySchema(db.pool);
   await reportChat.initSchema(db.pool);
-  if(process.env.ADMIN_WEB_ENABLED==='true'){
-    try {
-      const list=await db.pool.query('SELECT student_id FROM prep22_accounts');
-      for(const row of list.rows)prepAccountStudents.add(Number(row.student_id));
-    }catch(err){console.warn('Prep 22 menu unavailable',err.code);}
-  }
   await require('./discussionOutageRepair').initSchema(db.pool);
   await stageCorrections.initSchema();
   await instituteLinks.initSchema();
@@ -7342,7 +7352,13 @@ async function main() {
   } catch(err) {console.warn('تعذر تفعيل قائمة أوامر تليجرام:',err.message);}
   if(process.env.ADMIN_WEB_ENABLED==='true') {
     adminServer=await require('./adminServer').startAdminServer({db,studies,adminData,scheduler,botToken:BOT_TOKEN,adminIds:ADMIN_IDS,
-      wakeNotifications:()=>outboxWorker.tick({force:true})});
+      wakeNotifications:()=>outboxWorker.tick({force:true}),
+      onPrepAccountSaved:async({studentId,telegramId})=>{
+        const student=await withPrepAccountStatus(await db.getStudentByTelegramId(telegramId));
+        if(!student||Number(student.id)!==Number(studentId)||student.prepAccountStatus!=='saved')return;
+        await bot.telegram.sendMessage(Number(telegramId),'✅ تم حفظ بيانات حسابك الدراسي. ستجدها من زر «🎓 عرض الحساب الدراسي». سنُشعرك عند تفعيله.',
+          student.official_confirmed_at?studentMainMenu(student):{});
+      }});
   }
 
   // مراجع المؤقتات لإيقافها عند الإغلاق المنظم
