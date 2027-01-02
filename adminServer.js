@@ -72,6 +72,38 @@ function createAdminServer({db,studies,adminData,scheduler,botToken,adminIds,ori
       let result,m;
       if(req.method==='POST'&&route==='/browser-ticket')return json(res,200,{ticket:browserTickets.issue(token)});
       if(req.method==='POST'&&route==='/logout'){sessions.revoke(token);return json(res,200,{ok:true});}
+      if(req.method==='POST'&&/^\/prep22\/\d+\/register$/.test(route)){
+        if(req.headers.origin!==origin)throw appError('مصدر الطلب غير مسموح.','FORBIDDEN',403);
+        const id=positiveInt(route.split('/')[2]);
+        const body=await readJson(req);
+        if(body.confirmed!==true)throw appError('أكد تسجيل الحساب نيابةً عن الطالب.');
+        const validated=validatePrep22Credentials(body.email,body.password);
+        if(validated.error)throw appError(validated.error);
+        if(body.password!==body.passwordConfirmation)throw appError('كلمتا المرور غير متطابقتين.');
+        const c=await db.pool.connect();
+        let saved;
+        try{
+          await c.query('BEGIN');
+          const r=await c.query(`UPDATE prep22_accounts f SET email=$2,encrypted=$3,saved_at=now()
+            FROM students s JOIN enrollments e ON e.student_id=s.id AND e.stage_season_id=3 AND e.status='active'
+            JOIN stage_seasons ss ON ss.id=e.stage_season_id AND ss.stage_id=s.stage_id AND ss.is_active
+            WHERE f.student_id=$1 AND f.student_id=s.id AND f.telegram_id=s.telegram_id AND s.is_active
+              AND f.email IS NULL AND f.encrypted IS NULL
+            RETURNING f.student_id,f.telegram_id,f.email,f.saved_at`,[id,validated.mail,portalSecret(botToken,id,body.password)]);
+          if(!r.rowCount)throw appError('الطالب غير مشمول أو أن بيانات الحساب مسجلة مسبقًا. حدّث القائمة.','CONFLICT',409);
+          saved=r.rows[0];
+          // Transactional audit contains neither email nor password nor encrypted material.
+          await c.query(`INSERT INTO admin_audit_log(actor_id,action,entity_type,entity_id,before_data,after_data)
+            VALUES($1,'prep22_admin_register','student',$2,NULL,$3::jsonb)`,[actor.id,id,JSON.stringify({registered:true,source:'admin'})]);
+          await c.query('COMMIT');
+        }catch(err){
+          await c.query('ROLLBACK');
+          if(err.code==='23505')throw appError('البريد مستخدم لحساب آخر.','CONFLICT',409);
+          throw err;
+        }finally{c.release();}
+        notifyPrepSaved(onPrepAccountSaved,saved.student_id,Number(saved.telegram_id));
+        return json(res,200,{id:saved.student_id,email:saved.email,saved_at:saved.saved_at});
+      }
       if(req.method==='POST'&&route==='/prep22/registered.md'){
         if(req.headers.origin!==origin)throw appError('مصدر الطلب غير مسموح.','FORBIDDEN',403);
         const body=await readJson(req);
@@ -101,7 +133,11 @@ function createAdminServer({db,studies,adminData,scheduler,botToken,adminIds,ori
       }
 
       if(req.method==='GET'){
-        if(route==='/prep22')return json(res,200,(await db.pool.query('SELECT s.id,s.full_name,f.email,f.saved_at FROM prep22_accounts f JOIN students s ON s.id=f.student_id ORDER BY s.full_name')).rows);
+        if(route==='/prep22')return json(res,200,(await db.pool.query(`SELECT s.id,s.full_name,f.email,f.saved_at
+          FROM prep22_accounts f JOIN students s ON s.id=f.student_id AND s.telegram_id=f.telegram_id AND s.is_active
+          JOIN enrollments e ON e.student_id=s.id AND e.stage_season_id=3 AND e.status='active'
+          JOIN stage_seasons ss ON ss.id=e.stage_season_id AND ss.stage_id=s.stage_id AND ss.is_active
+          ORDER BY s.full_name,s.id`)).rows);
         if(route==='/stages')result=await adminData.stages(q.seasonId?positiveInt(q.seasonId):null);
         else if(route==='/discussion-outage-repair')result=await discussionOutageRepair.status();
         else if(/^\/stages\/\d+$/.test(route))result=await adminData.stage(positiveInt(route.split('/')[2]),q.seasonId?positiveInt(q.seasonId):null);
@@ -622,6 +658,17 @@ function portalClient(){
   };
   call('read').then(render).catch(err=>note(err.message));
 }
+function validatePrep22Credentials(email,password){
+  const mail=typeof email==='string'?email.trim().toLowerCase():'';
+  if(mail.length>254||!/^[_a-z0-9.+%-]+@[a-z0-9.-]+\.[a-z]{2,63}$/.test(mail)||mail.includes('..'))return {error:'أدخل بريدًا إلكترونيًا صحيحًا.'};
+  if(typeof password!=='string'||Array.from(password).length<6||password.length>128||/\s/.test(password))return {error:'أدخل ستة أحرف أو أرقام على الأقل دون فراغات.'};
+  return {mail};
+}
+function notifyPrepSaved(callback,studentId,telegramId){
+  if(typeof callback==='function')void Promise.resolve()
+    .then(()=>callback({studentId,telegramId}))
+    .catch(err=>console.warn('Prep22 menu refresh failed',err.code||err.name));
+}
 async function prepPortal(req,res,url,db,botToken,origin,json,onPrepAccountSaved){
   const path=url.pathname;
   if(req.method==='GET'){
@@ -646,16 +693,12 @@ async function prepPortal(req,res,url,db,botToken,origin,json,onPrepAccountSaved
       return json(res,200,{password:portalSecret(botToken,row.student_id,result.rows[0].encrypted,true)});
     }
     if(action!=='save')return json(res,400,{});
-    const mail=typeof email==='string'?email.trim().toLowerCase():'';
-    if(mail.length>254||!/^[_a-z0-9.+%-]+@[a-z0-9.-]+\.[a-z]{2,63}$/.test(mail)||mail.includes('..'))return json(res,400,{error:'أدخل بريدًا إلكترونيًا صحيحًا.'});
-    if(typeof password!=='string'||Array.from(password).length<6||password.length>128||/\s/.test(password))return json(res,400,{error:'أدخل ستة أحرف أو أرقام على الأقل دون فراغات.'});
+    const validated=validatePrep22Credentials(email,password);
+    if(validated.error)return json(res,400,{error:validated.error});
+    const mail=validated.mail;
     const result=await db.pool.query(`UPDATE prep22_accounts SET email=$1,encrypted=$2,saved_at=now() WHERE student_id=$3 AND telegram_id=$4 AND email IS NULL RETURNING email`,[mail,portalSecret(botToken,row.student_id,password),row.student_id,actor.id]);
     if(!result.rowCount)return json(res,409,{error:'سُجل الحساب مسبقًا. أعد فتح النموذج.'});
-    // Only notify after an actual successful save; failure to refresh Telegram
-    // must not undo a saved account or expose any account data.
-    if(typeof onPrepAccountSaved==='function')void Promise.resolve()
-      .then(()=>onPrepAccountSaved({studentId:row.student_id,telegramId:actor.id}))
-      .catch(err=>console.warn('Prep22 menu refresh failed',err.code||err.name));
+    notifyPrepSaved(onPrepAccountSaved,row.student_id,actor.id);
     return json(res,200,{email:mail});
   }catch(err){return json(res,err.code==='23505'?409:400,{error:err.code==='23505'?'البريد مستخدم. راجع شؤون الطلبة.':'تعذر إكمال الطلب. أعد فتح النموذج أو راجع شؤون الطلبة.'});}
 }
@@ -672,17 +715,59 @@ function prepAdminMenu(){
       if(request!==sequence)return;
       view='prep22';currentStage=null;setNav('prep22');btn.classList.add('active');
       document.querySelector('#breadcrumb').textContent='المعهد / حسابات التمهيدي';
-      const saved=rows.filter(r=>r.email).length;
-      setContent(head('حسابات التمهيدي • الدورة 22','المشمولون '+rows.length+'، سجّلوا بياناتهم '+saved+'، المتبقون '+(rows.length-saved))+
-        '<p>انسخ البريد وكلمة مرور الموقع لكل طالب مسجّل والصقهما في نموذج إنشاء الحساب أو تغيير كلمة المرور في الموقع الدراسي. يمكن تنزيل بيانات المسجلين في ملف خاص بالإدارة لإنشاء الحسابات.</p>'+
+      let saved=rows.filter(r=>r.email).length;
+      setContent(head('حسابات التمهيدي • الدورة 22')+
+        '<p id="prep22-counts"></p>'+ 
+        '<p>يمكن تسجيل حساب الطالب غير المسجّل نيابةً عنه، أو نسخ وتنزيل بيانات الحسابات المكتملة لإنشائها في الموقع الدراسي.</p>'+
         '<p><a href="https://hz.turathalanbiaa.com/student/create/1" target="_blank" rel="noopener noreferrer">فتح إضافة طالب في الموقع الدراسي</a></p>'+
-        '<label>بحث باسم الطالب أو بريده <input id="prep22-search" type="search" autocomplete="off"></label> <label><input id="prep22-ready" type="checkbox" checked> عرض المسجّلين فقط</label>'+
+        '<label>بحث باسم الطالب أو بريده <input id="prep22-search" type="search" autocomplete="off"></label> <label>الحالة <select id="prep22-ready"><option value="pending" selected>بانتظار التسجيل</option><option value="saved">المسجّلون</option><option value="all">الكل</option></select></label>'+
         '<p><button type="button" class="primary" id="prep22-export">تنزيل بيانات المسجّلين (MD)</button></p>'+
+        '<section id="prep22-manual" class="detail-section" hidden><h2 id="prep22-manual-title"></h2>'+
+        '<form id="prep22-manual-form" autocomplete="off"><label>بريد الطالب الإلكتروني<input id="prep22-mail" type="email" dir="ltr" maxlength="254" required autocomplete="off"></label>'+
+        '<label>كلمة مرور جديدة خاصة بالموقع الدراسي<input id="prep22-pwd" type="password" dir="ltr" minlength="6" maxlength="128" required autocomplete="new-password"></label>'+
+        '<label>تأكيد كلمة المرور<input id="prep22-again" type="password" dir="ltr" minlength="6" maxlength="128" required autocomplete="new-password"></label>'+
+        '<p>لا تستخدم كلمة مرور بريد الطالب أو تليغرام. سيظهر الحساب للطالب بعد الحفظ ويُشعر بذلك.</p>'+
+        '<div class="form-actions"><button type="button" id="prep22-generate">توليد كلمة مرور جديدة</button> <button type="submit" class="primary" id="prep22-manual-save">حفظ بيانات الحساب</button> <button type="button" id="prep22-manual-cancel">إلغاء</button></div></form></section>'+
         '<p id="prep22-status" role="status"></p>'+
         '<div class="table-wrap"><table><thead><tr><th>رقم الطالب</th><th>الاسم</th><th>البريد الإلكتروني</th><th>الحالة</th><th>إنشاء الحساب</th></tr></thead><tbody id="prep22-rows"></tbody></table></div>');
       const root=document.querySelector('#prep22-rows'), search=document.querySelector('#prep22-search'), ready=document.querySelector('#prep22-ready'), status=document.querySelector('#prep22-status');
       const exportButton=document.querySelector('#prep22-export');
-      exportButton.disabled=!saved;
+      const countLabel=document.querySelector('#prep22-counts'), manual=document.querySelector('#prep22-manual'), form=document.querySelector('#prep22-manual-form');
+      const mail=document.querySelector('#prep22-mail'), pwd=document.querySelector('#prep22-pwd'), again=document.querySelector('#prep22-again');
+      const saveButton=document.querySelector('#prep22-manual-save'), cancelButton=document.querySelector('#prep22-manual-cancel');
+      let selected=null;
+      function updateCounts(){
+        saved=rows.filter(r=>r.email).length;
+        countLabel.textContent='المشمولون '+rows.length+'، سجّلوا بياناتهم '+saved+'، المتبقون '+(rows.length-saved);
+        exportButton.disabled=!saved;
+      }
+      function closeManual(){selected=null;form.reset();manual.hidden=true;}
+      cancelButton.onclick=closeManual;
+      document.querySelector('#prep22-generate').onclick=()=>{
+        const alphabet='ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789';
+        const bytes=crypto.getRandomValues(new Uint32Array(12));
+        const generated=Array.from(bytes,n=>alphabet[n%alphabet.length]).join('');
+        pwd.value=generated;again.value=generated;
+        status.textContent='تم توليد كلمة مرور جديدة خاصة بالموقع.';
+      };
+      form.onsubmit=async event=>{
+        event.preventDefault();event.stopPropagation();
+        if(!selected||saveButton.disabled)return;
+        if(pwd.value!==again.value){status.textContent='كلمتا المرور غير متطابقتين.';return;}
+        const row=selected;
+        saveButton.disabled=true;cancelButton.disabled=true;
+        try{
+          if(!await confirmAction('تأكيد تسجيل بيانات الحساب نيابةً عن الطالب: '+row.full_name+'؟'))return;
+          if(request!==sequence||selected!==row)return;
+          const data=await api('/prep22/'+row.id+'/register',{email:mail.value,password:pwd.value,passwordConfirmation:again.value,confirmed:true},'POST');
+          if(request!==sequence)return;
+          row.email=data.email;row.saved_at=data.saved_at;
+          closeManual();updateCounts();draw();
+          status.textContent='تم حفظ بيانات حساب الطالب '+row.full_name+' وإضافته إلى قائمة المسجلين.';
+        }catch(err){status.textContent=err.message||'تعذر حفظ الحساب.';}
+        finally{saveButton.disabled=false;cancelButton.disabled=false;}
+      };
+      updateCounts();
       exportButton.onclick=async()=>{
         if(exportButton.disabled)return;
         exportButton.disabled=true;
@@ -700,12 +785,22 @@ function prepAdminMenu(){
       };
       function draw(){
         const q=search.value.trim().toLowerCase();
-        const matched=rows.filter(r=>(!ready.checked||r.email)&&(!q||[r.id,r.full_name,r.email].some(v=>String(v||'').toLowerCase().includes(q))));
-        root.innerHTML=matched.map(r=>'<tr><td>'+esc(r.id)+'</td><td>'+esc(r.full_name)+'</td><td dir="ltr">'+esc(r.email||'—')+'</td><td>'+(r.email?'حُفظت البيانات':'بانتظار التسجيل')+'</td><td>'+(r.email?'<button type="button" data-prep-email="'+esc(r.id)+'">نسخ البريد</button> <button type="button" data-prep-password="'+esc(r.id)+'">نسخ كلمة مرور الموقع</button>':'—')+'</td></tr>').join('');
+        const matched=rows.filter(r=>(ready.value==='all'||(ready.value==='saved'?!!r.email:!r.email))&&(!q||[r.id,r.full_name,r.email].some(v=>String(v||'').toLowerCase().includes(q))));
+        root.innerHTML=matched.map(r=>'<tr><td>'+esc(r.id)+'</td><td>'+esc(r.full_name)+'</td><td dir="ltr">'+esc(r.email||'—')+'</td><td>'+(r.email?'حُفظت البيانات':'بانتظار التسجيل')+'</td><td>'+(r.email?'<button type="button" data-prep-email="'+esc(r.id)+'">نسخ البريد</button> <button type="button" data-prep-password="'+esc(r.id)+'">نسخ كلمة مرور الموقع</button>':'<button type="button" data-prep-register="'+esc(r.id)+'">إدخال بيانات الحساب</button>')+'</td></tr>').join('');
         if(!matched.length)root.innerHTML='<tr><td colspan="5">لا توجد نتائج مطابقة.</td></tr>';
       }
       search.oninput=draw;ready.onchange=draw;
       root.addEventListener('click',async event=>{
+        const register=event.target.closest('button[data-prep-register]');
+        if(register){
+          if(saveButton.disabled)return;
+          const row=rows.find(r=>String(r.id)===register.dataset.prepRegister&&!r.email);
+          if(!row)return;
+          closeManual();selected=row;manual.hidden=false;
+          document.querySelector('#prep22-manual-title').textContent='إدخال حساب: '+row.full_name;
+          manual.scrollIntoView?.({block:'nearest'});mail.focus();return;
+        }
+
         const control=event.target.closest('button[data-prep-email],button[data-prep-password]');
         if(!control)return;
         const id=control.dataset.prepEmail||control.dataset.prepPassword;
