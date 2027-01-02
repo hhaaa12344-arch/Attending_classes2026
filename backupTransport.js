@@ -3,29 +3,30 @@ const fs = require('node:fs/promises');
 const { Telegram } = require('telegraf');
 const { boundedTelegram } = require('./backups');
 
-// Use a sized multipart body for the verified backup instead of the legacy
-// chunked multipart stream. Only the dedicated backup sender uses this path.
+// Dedicated document transport: use sized multipart bodies, not legacy chunked streams.
+// The backup edit and the private admin Markdown export never block the global reply queue.
 function createBackupTelegram(token, { fetchImpl = globalThis.fetch, timeoutMs = 600000 } = {}) {
   const telegram = new Telegram(token);
   const original = telegram.callApi.bind(telegram);
   telegram.callApi = async (method, payload, options = {}) => {
-    const document = payload?.media?.media;
-    if (method !== 'editMessageMedia' || payload?.media?.type !== 'document' || typeof document?.source !== 'string') {
-      return original(method, payload, options);
+    const isBackup=method==='editMessageMedia'&&payload?.media?.type==='document'&&typeof payload.media.media?.source==='string';
+    const isBuffer=method==='sendDocument'&&Buffer.isBuffer(payload?.document?.source);
+    if(!isBackup&&!isBuffer)return original(method,payload,options);
+    const document=isBackup?payload.media.media:payload.document;
+    const size=isBackup?(await fs.stat(document.source)).size:document.source.length;
+    if(size>49*1024*1024)throw Error(isBackup?'النسخة المضغوطة تجاوزت حد رفع تليجرام؛ بقيت النسخة السابقة محفوظة.':'حجم الملف تجاوز حد رفع تليجرام.');
+    const bytes=isBackup?await fs.readFile(document.source):document.source;
+    const form=new FormData();
+    for(const [key,value] of Object.entries(payload)){
+      if(value==null||(!isBackup&&key==='document'))continue;
+      form.set(key,isBackup&&key==='media'?JSON.stringify({...value,media:'attach://backup_document'}):
+        typeof value==='object'?JSON.stringify(value):String(value));
     }
-    const stat = await fs.stat(document.source);
-    if (stat.size > 49 * 1024 * 1024) throw Error('النسخة المضغوطة تجاوزت حد رفع تليجرام؛ بقيت النسخة السابقة محفوظة.');
-    const bytes = await fs.readFile(document.source);
-    const form = new FormData();
-    for (const [key, value] of Object.entries(payload)) {
-      if (value == null) continue;
-      form.set(key, key === 'media' ? JSON.stringify({ ...value, media: 'attach://backup_document' }) :
-        typeof value === 'object' ? JSON.stringify(value) : String(value));
-    }
-    form.set('backup_document', new Blob([bytes], { type: 'application/gzip' }), document.filename || 'backup.json.gz');
+    form.set(isBackup?'backup_document':'document',new Blob([bytes],{type:isBackup?'application/gzip':'text/markdown; charset=utf-8'}),
+      document.filename||(isBackup?'backup.json.gz':'document.md'));
     let response, data;
     try {
-      response = await fetchImpl(`https://api.telegram.org/bot${token}/editMessageMedia`, {
+      response = await fetchImpl(`https://api.telegram.org/bot${token}/${method}`, {
         method: 'POST', body: form, signal: options.signal, redirect: 'error'
       });
       data = await response.json();
